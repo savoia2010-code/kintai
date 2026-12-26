@@ -158,3 +158,82 @@ test('planArrivals: 年休の日・範囲外・開始終了の打刻は使わな
               { date: '2026-11-03', type: 'start', clientTime: '2026-11-03T09:00:00+09:00' }] });
   assert.equal(r.changes.length, 0);
 });
+
+test('到着・出発の対象は日本時間で当日を含む14日間', () => {
+  assert.deepEqual(P.arrivalRange(at('2026-12-25T14:59:59Z')), { from: '2026-12-12', to: '2026-12-25' });
+  assert.deepEqual(P.arrivalRange(at('2026-12-25T15:00:00Z')), { from: '2026-12-13', to: '2026-12-26' });
+  assert.deepEqual(P.arrivalRange(at('2027-01-01T00:00:00+09:00')), { from: '2026-12-19', to: '2027-01-01' });
+});
+
+test('planArrivals: 出社以外は空欄も以前の自動入力も変えない。旧形式の出社は対象', () => {
+  const date = '2026-11-02';
+  const punches = [arr(date, 'arrive', '09:12'), arr(date, 'leave', '18:20')];
+  for (const entry of [
+    E(date, '出勤', 'リモート', '', '12:00'),
+    E(date, '出勤', '混在', '', '12:00'),
+    E(date, '出勤', '', '', '12:00'),
+    { ...E(date, '出勤', '', '', '12:00'), isRemote: true },
+    E(date, '年休', '出社', '', ''),
+    E(date, '欠勤', '出社', '', ''),
+  ]) {
+    const r = P.planArrivals({ range: R, entries: [entry], punches, marks: { [date]: { endTime: '12:00' } } });
+    assert.deepEqual(r.changes, []);
+    assert.equal(r.marks[date], undefined);
+  }
+  const legacy = { ...E(date, '出勤', '', '09:00', ''), isRemote: false };
+  const r = P.planArrivals({ range: R, entries: [legacy], punches });
+  assert.deepEqual(r.changes[0].fields, ['endTime']);
+});
+
+test('planArrivals: 別端末の報告が自動入力と同じ時刻でも、その欄を確定する', () => {
+  const date = '2026-11-02';
+  const entries = [E(date, '出勤', '出社', '09:00', '12:00')];
+  const marks = { [date]: { startTime: '09:00', endTime: '12:00' } };
+  const moves = [arr(date, 'arrive', '08:40'), arr(date, 'leave', '18:20')];
+  const start = { date, type: 'start', source: 'app', clientTime: date + 'T09:05:00+09:00' };
+  const end = { date, type: 'end', source: 'app', clientTime: date + 'T12:25:00+09:00' };
+  const r = P.planArrivals({ range: R, entries, marks, punches: [...moves, start] });
+  assert.deepEqual(r.changes[0].fields, ['endTime']);
+  assert.deepEqual(r.marks[date], { startTime: '', endTime: '18:00' });
+  const both = P.planArrivals({ range: R, entries, marks, punches: [end, ...moves, start] });
+  assert.deepEqual(both.changes, []);
+  assert.deepEqual(both.marks, {});
+  assert.deepEqual(marks[date], { startTime: '09:00', endTime: '12:00' });
+});
+
+test('planArrivals: 手で直した時刻は、後で以前の自動入力と同じにしても上書きしない', () => {
+  const date = '2026-11-02';
+  const punches = [arr(date, 'leave', '18:20')];
+  const marks = { [date]: { startTime: '09:00', endTime: '12:00' } };
+  const entry = E(date, '出勤', '出社', '09:00', '13:00');
+  const r = P.planArrivals({ range: R, entries: [entry], marks, punches });
+  assert.deepEqual(r.changes, []);
+  assert.deepEqual(r.marks[date], { startTime: '09:00', endTime: '' });
+  const next = P.planArrivals({ range: R, entries: [{ ...entry, endTime: '12:00' }], marks: r.marks, punches });
+  assert.deepEqual(next.changes, []);
+});
+
+test('planArrivals: 削除済みの日は再作成しない。再入力済みの記録は通常通り扱う', () => {
+  const date = '2026-11-02';
+  const punches = [arr(date, 'arrive', '09:12'), arr(date, 'leave', '18:20')];
+  const r = P.planArrivals({ range: R, entries: [], deleted: [date], punches, marks: { [date]: { startTime: '09:00' } } });
+  assert.deepEqual(r.changes, []);
+  assert.deepEqual(r.marks, {});
+  const saved = E(date, '出勤', '出社', '08:30', '');
+  const again = P.planArrivals({ range: R, entries: [saved], deleted: [date], punches });
+  assert.deepEqual(again.changes[0].fields, ['endTime']);
+});
+
+test('到着・出発は受信日の時系列で選び、翌日未明の終了報告は指定された勤務日に残す', () => {
+  const date = '2026-11-02';
+  const punches = [
+    arr(date, 'leave', '18:42'), arr(date, 'arrive', '09:05'), arr(date, 'leave', '01:10'),
+    { date, type: 'end', clientTime: '2026-11-03T00:40:00+09:00' },
+    { date, type: 'end', clientTime: '2026-11-02T21:10:00+09:00' },
+  ];
+  const r = P.planArrivals({ range: R, entries: [], punches });
+  assert.equal(r.changes[0].entry.endTime, '18:30');
+  const [comparison] = P.comparePunches([], punches, R);
+  assert.equal(comparison.info, '到着 09:05・出発 18:42');
+  assert.equal(comparison.suggestion.endTime, '00:30');
+});

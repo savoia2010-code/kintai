@@ -21,7 +21,7 @@
   <!-- タイムライン照合のロジック（ブラウザ内だけで処理） -->
   <script src="timeline.js?v=2"></script>
   <!-- 打刻（開始・終了報告の自動保存と、打刻との照合） -->
-  <script src="punch.js?v=2"></script>
+  <script src="punch.js?v=3"></script>
 
   <!-- Font Awesome 6 -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
@@ -78,12 +78,8 @@
     const pad = n => String(n).padStart(2, '0');
 
     function getNow() {
-      const d = new Date();
-      return {
-        date:  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
-        time:  `${pad(d.getHours())}:${pad(d.getMinutes())}`,
-        month: `${d.getFullYear()}-${pad(d.getMonth() + 1)}`,
-      };
+      const jst = new Date(Date.now() + 9 * 3600000).toISOString();
+      return { date: jst.slice(0, 10), time: jst.slice(11, 16), month: jst.slice(0, 7) };
     }
 
     function timeToMins(t) {
@@ -94,11 +90,11 @@
 
     /** 終業 < 始業 の場合は翌日扱い（深夜対応） */
     function calcActualMins(start, end, brk) {
-      if (!start || !end) return 0;
+      if (!start || !end || start === end) return 0; // 同じ30分枠での開始・終了
       let s = timeToMins(start);
       let e = timeToMins(end);
       const b = timeToMins(brk || '00:00');
-      if (e <= s) e += 1440; // 日をまたぐ
+      if (e < s) e += 1440; // 日をまたぐ
       return Math.max(0, e - s - b);
     }
 
@@ -152,7 +148,6 @@
       return `${p.startMonth}/26〜${p.month}/25`;
     }
 
-    // 今日が属する○月度を YYYY-MM で返す (GAS getSheetName と同ルール)
     /** 'YYYY-MM' を n か月ずらす */
     function shiftMonth(ym, n) {
       const [y, m] = ym.split('-').map(Number);
@@ -169,6 +164,11 @@
     function formatReportMonth(ym) {
       const [y, m] = ym.split('-');
       return `${y}年${parseInt(m)}月度 ${formatPeriodLabel(ym)}`;
+    }
+
+    /** 同じミリ秒に取り込んだ行と、自動作成した行のIDを重複させない */
+    function nextEntryId(entries) {
+      return entries.reduce((id, e) => Number.isSafeInteger(e.id) && e.id >= id ? e.id + 1 : id, Date.now());
     }
 
     /**
@@ -191,7 +191,7 @@
         updated++;
         return { ...e, ...r, id: e.id };
       });
-      const now   = Date.now();
+      const now   = nextEntryId(kept);
       const added = [...remoteByDate.values()].map((r, i) => ({ ...r, id: now + i }));
       return {
         entries: [...merged, ...added].sort((a, b) => a.date.localeCompare(b.date)),
@@ -227,10 +227,7 @@
     }
 
     function getCurrentReportMonth() {
-      const d = new Date();
-      let y = d.getFullYear(), m = d.getMonth() + 1;
-      if (d.getDate() >= 26) { m += 1; if (m > 12) { m = 1; y += 1; } }
-      return `${y}-${pad(m)}`;
+      return toReportMonth(getNow().date);
     }
 
     const LOCATION_OPTIONS  = ['リモート', '出社', '混在'];
@@ -240,11 +237,24 @@
     const DELIVERABLE_ICONS = { '動画': '🎬', 'アプリ': '📱', '画像': '🖼️', 'その他': '📎' };
     const SENT_IMAGES_KEY   = 'kintai_v1_sent_images';
     const ACCESS_KEY_KEY    = 'kintai_v1_access_key';
-    const OFFICE_KEY        = 'kintai_v1_office';
+    const OFFICE_KEY        = 'kintai_v1_office';        // 会社の場所（この端末にだけ保存。GASへは送らない）
     const AUTO_PUNCH_KEY    = 'kintai_v1_auto_punch';    // 到着・出発から自動で入れた始業・終業（{日付: {startTime, endTime}}）
-    const CHATWORK_POST_KEY = 'kintai_v1_chatwork_post'; // 開始・終了報告を Chatwork にも投稿するか（既定は投稿しない）    // 会社の場所（この端末にだけ保存。GASへは送らない）
+    const CHATWORK_POST_KEY = 'kintai_v1_chatwork_post'; // 開始・終了報告を Chatwork にも投稿するか（既定は投稿しない）
     const PENDING_KEY       = 'kintai_v1_pending';   // { 日付: 'save:…' | 'delete:…' } GASへ未送信の変更
     const SYNC_FIELDS       = ['category', 'startTime', 'endTime', 'breakTime', 'actualMins', 'deemedMins', 'overtime', 'location', 'notes'];
+
+    function readAutoTimes() {
+      try { return JSON.parse(localStorage.getItem(AUTO_PUNCH_KEY) || '{}') || {}; } catch { return {}; }
+    }
+
+    /** 明示的に入力した欄は、前回の自動入力と同じ時刻でも保護する */
+    function forgetAutoTimes(date, fields = ['startTime', 'endTime']) {
+      const marks = readAutoTimes();
+      if (!marks[date]) return;
+      fields.forEach(f => { marks[date][f] = ''; });
+      if (!marks[date].startTime && !marks[date].endTime) delete marks[date];
+      try { localStorage.setItem(AUTO_PUNCH_KEY, JSON.stringify(marks)); } catch {}
+    }
 
     /** 重複判定キー: ファイル名 + サイズ */
     const fileKey = f => `${f.name}|${f.size}`;
@@ -291,7 +301,7 @@
       const bg = { success: 'bg-emerald-500', error: 'bg-red-500', info: 'bg-blue-500' };
       const icon = { success: 'fa-circle-check', error: 'fa-circle-xmark', info: 'fa-circle-info' };
       return (
-        <div className={`fixed top-4 left-1/2 z-[200] px-5 py-3 rounded-2xl shadow-xl text-white text-sm font-semibold flex items-center gap-2 max-w-xs toast-anim ${bg[toast.type] || bg.success}`}
+        <div role="status" className={`pointer-events-none fixed top-4 left-1/2 z-[200] w-11/12 px-5 py-3 rounded-2xl shadow-xl text-white text-sm font-semibold flex items-center gap-2 max-w-xs toast-anim ${bg[toast.type] || bg.success}`}
           style={{ transform: 'translateX(-50%)' }}>
           <i className={`fa-solid ${icon[toast.type] || icon.success}`}></i>
           {toast.message}
@@ -333,6 +343,44 @@
       noData:          { icon: 'fa-solid fa-question',            cls: 'text-slate-400 bg-slate-50'     },
     };
 
+    /** 「一致した日を隠す」に関係なく、届いた打刻をシートの下から順に確認できる */
+    function PunchLog({ punches }) {
+      const labels = { start: '開始', end: '終了', arrive: '到着', leave: '出発' };
+      const sources = { app: 'アプリ', shortcut: 'ショートカット' };
+      return (
+        <details className="rounded-xl bg-slate-50 text-xs text-slate-700">
+          <summary className="cursor-pointer p-3 font-semibold text-blue-700">
+            打刻ログを確認（{punches.length}件）
+          </summary>
+          {punches.length === 0 ? (
+            <p className="px-3 pb-3">この月度の打刻はありません。</p>
+          ) : (
+            <div className="max-h-56 overflow-y-auto px-3 pb-2">
+              <table className="w-full text-left tabular-nums">
+                <thead className="sticky top-0 bg-slate-50 text-slate-500">
+                  <tr><th className="pb-1">受信日時（日本時間）</th><th>種別</th><th>送り元</th></tr>
+                </thead>
+                <tbody>
+                  {[...punches].reverse().map((p, i) => (
+                    <tr key={i} className="border-t border-slate-200">
+                      <td className="py-2">
+                        {(p.receivedAt || '').slice(5).replace('-', '/') || '—'}
+                        {p.receivedAt && p.date && !p.receivedAt.startsWith(p.date) && (
+                          <span className="block text-[11px] text-slate-500">勤務日 {p.date.slice(5).replace('-', '/')}</span>
+                        )}
+                      </td>
+                      <td className="font-semibold">{labels[p.type] || '—'}</td>
+                      <td>{sources[p.source] || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </details>
+      );
+    }
+
     function TimelinePanel({ timeline, error, office, entries, month, onMonthChange, months,
                              onPickFile, choosingOffice, setChoosingOffice, saveOffice, onApply, onEdit, punchData, gasOn }) {
       const TL = window.KintaiTimeline;
@@ -349,7 +397,7 @@
       }
       // 打刻との照合（タイムラインを読み込まなくても使える）
       let punchRows = [];
-      const punchReady = punchData && punchData.month === month && punchData.punches;
+      const punchReady = gasOn && punchData && punchData.month === month && punchData.punches;
       if (punchReady) {
         const p = getReportPeriod(month);
         punchRows = window.KintaiPunch.comparePunches(entries, punchData.punches, { from: p.startDate, to: p.endDate });
@@ -460,11 +508,12 @@
                 <i className="fa-solid fa-stamp mr-1 text-blue-400"></i>打刻との照合{punchReady && `（一致 ${punchOk} 日）`}
               </h3>
               {!gasOn && <p className="text-xs text-slate-400">設定タブで接続すると、開始・終了報告の打刻と照らし合わせます</p>}
-              {gasOn && !punchData && <p className="text-xs text-slate-400">打刻を取得しています…</p>}
+              {gasOn && punchData?.month !== month && <p className="text-xs text-slate-400">打刻を取得しています…</p>}
               {gasOn && punchData && punchData.month === month && punchData.error && (
                 <p className="text-xs text-red-600">打刻を取得できませんでした: {punchData.error}</p>
               )}
-              {punchReady && punchShown.length === 0 && (
+              {punchReady && <PunchLog punches={punchData.punches} />}
+              {punchReady && punchRows.length > 0 && punchShown.length === 0 && (
                 <p className="text-xs text-slate-400 text-center py-2">確認が必要な日はありません</p>
               )}
               {punchShown.map(r => renderRow(r, 'p' + r.date))}
@@ -524,6 +573,7 @@
         try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '{}'); } catch { return {}; }
       });
       const [syncing,          setSyncing]          = useState(false);
+      const [sendingPunch,     setSendingPunch]     = useState(false);
       const [lastSync,         setLastSync]         = useState(null); // { at, added, updated, pushed } | { at, error }
       const [backupResult,     setBackupResult]     = useState(null); // { entries, deliverables, tasks, conn } | { error }
       const [backupWithConn,   setBackupWithConn]   = useState(false); // 接続設定（URL・合言葉）も書き出すか
@@ -547,17 +597,24 @@
       const imageRef  = useRef(null);
       const backupRef = useRef(null);
       const entriesRef = useRef(entries);
+      const formRef = useRef(form);
       const pendingRef = useRef(pending);
-      const syncingRef = useRef(false);
+      const syncingRef = useRef(null);
+      const savingByDate = useRef(new Map());
+      const editedDuringSync = useRef(new Set());
+      const editedTimes = useRef(new Set());
       const lastSyncAt = useRef(0);
       const syncFnRef  = useRef(null);
       const dragDepth = useRef(0);
+      const toastTimer = useRef(null);
 
       /* ---------- Persist entries ---------- */
       useEffect(() => {
         entriesRef.current = entries;
         localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
       }, [entries]);
+
+      useEffect(() => { formRef.current = form; }, [form]);
 
       useEffect(() => {
         localStorage.setItem(DELIVERABLES_KEY, JSON.stringify(deliverables));
@@ -580,14 +637,16 @@
 
       /* ---------- Toast helper ---------- */
       const showToast = useCallback((message, type = 'success') => {
+        clearTimeout(toastTimer.current);
         setToast({ message, type });
-        setTimeout(() => setToast(null), 3000);
+        toastTimer.current = setTimeout(() => setToast(null), 3000);
       }, []);
 
       /* ---------- Form handlers ---------- */
       const TIME_FIELDS = new Set(['startTime', 'endTime', 'breakTime', 'overtime']);
 
       const handleFormChange = (field, value) => {
+        if (field === 'startTime' || field === 'endTime') editedTimes.current.add(field);
         setForm(prev => {
           const next = { ...prev, [field]: TIME_FIELDS.has(field) ? snapToHalfHour(value) : value };
           if (field === 'category' && isTimeOff(value)) {
@@ -607,6 +666,7 @@
       };
 
       const resetForm = () => {
+        editedTimes.current.clear();
         setForm(makeDefaultForm());
         setSelectedTasks([]);
         setEditingId(null);
@@ -621,12 +681,18 @@
         const deemedMins = getDeemedMins(form.category);
         const location   = form.category === '欠勤' ? '' : (form.location || 'リモート');
 
-        const entry = { ...form, location, notes: selectedTasks.join(', '), actualMins, deemedMins, id: editingId || Date.now() };
+        const entry = { ...form, location, notes: selectedTasks.join(', '), actualMins, deemedMins, id: editingId || nextEntryId(entries) };
 
         if (editingId) {
           // 日付を変えて更新した場合は、元の日付の行をスプレッドシートから消す
           const original = entries.find(e => e.id === editingId);
           if (original && original.date !== entry.date) pushRecord('delete', { action: 'deleteRecord', date: original.date });
+          if (original && original.date === entry.date && entry.location === '出社' && !isTimeOff(entry.category)) {
+            // 備考だけの更新では、昼の外出で入った終業を確定させない
+            forgetAutoTimes(entry.date, ['startTime', 'endTime'].filter(f => editedTimes.current.has(f) || entry[f] !== original[f]));
+          } else {
+            forgetAutoTimes(entry.date);
+          }
           setEntries(prev => prev.map(e => e.id === editingId ? entry : e));
           showToast('記録を更新しました');
           setEditingId(null);
@@ -635,6 +701,7 @@
             showToast('この日付の記録は既に存在します', 'error');
             return;
           }
+          forgetAutoTimes(entry.date);
           setEntries(prev =>
             [...prev, entry].sort((a, b) => a.date.localeCompare(b.date))
           );
@@ -642,6 +709,7 @@
           // 次の日付へ進め、他の値は保持
           setForm(prev => ({ ...prev, date: advanceDate(prev.date) }));
         }
+        editedTimes.current.clear();
         pushRecord('save', { action: 'saveRecord', ...entry });
         if (returnToList) backToList();
       };
@@ -658,6 +726,7 @@
       useEffect(() => { if (tab !== 'input') setReturnToList(false); }, [tab]);
 
       const editEntry = (entry) => {
+        editedTimes.current.clear();
         setForm({
           date:      entry.date,
           category:  entry.category,
@@ -747,6 +816,18 @@
         return json;
       };
 
+      const fetchPunches = async (month) => {
+        const url = `${gasUrl.trim()}?action=getPunches&month=${month}&key=${encodeURIComponent(accessKey.trim())}`;
+        const res = await fetch(url, { method: 'GET', redirect: 'follow' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        if (json.status !== 'ok' || !Array.isArray(json.punches)) throw new Error(json.message || '打刻の取得に失敗しました');
+        if (json.punches.some(p => !p || typeof p.date !== 'string' || typeof p.receivedAt !== 'string')) {
+          throw new Error('打刻ログの日時を読み取れませんでした');
+        }
+        return json.punches;
+      };
+
       /* ---------- 未送信の変更の管理 ---------- */
       const updatePending = (fn) => {
         const next = fn({ ...pendingRef.current });
@@ -765,13 +846,34 @@
         return p;
       });
 
+      /** 同じ日の書き込みは順番に行う。同期と重なったときも送信中の結果を共用する */
+      const sendRecord = (payload, token) => {
+        const { date } = payload;
+        const prior = savingByDate.current.get(date);
+        if (prior?.token === token) return prior.promise;
+        const promise = (async () => {
+          if (prior) await prior.promise.catch(() => {}); // 古い変更の失敗で次の変更を止めない
+          if (pendingRef.current[date] !== token) return;
+          await gasPost(payload);
+          clearPending(date, token);
+        })().finally(() => {
+          if (savingByDate.current.get(date)?.token === token) savingByDate.current.delete(date);
+        });
+        savingByDate.current.set(date, { token, promise });
+        return promise;
+      };
+
       /** 記録の保存・削除をスプレッドシートへ送る（結果は待たない。失敗・未設定なら未送信として残し、次の同期で再送） */
       const pushRecord = (op, payload) => {
+        if (op === 'delete') forgetAutoTimes(payload.date);
+        if (syncingRef.current) editedDuringSync.current.add(payload.date);
         const token = markPending(payload.date, op);
         if (!gasConfigured()) return;
-        gasPost(payload)
-          .then(() => clearPending(payload.date, token))
-          .catch(err => showToast(`スプレッドシートへの送信に失敗（次の同期で再送します）: ${err.message}`, 'error'));
+        sendRecord(payload, token).catch(err => {
+          if (pendingRef.current[payload.date] === token) {
+            showToast(`スプレッドシートへの送信に失敗（次の同期で再送します）: ${err.message}`, 'error');
+          }
+        });
       };
 
       /* ---------- GAS 接続設定（この端末のブラウザにのみ保存） ---------- */
@@ -844,23 +946,33 @@
       };
 
       /* ---------- スプレッドシートと同期（未送信分を送ってから、スプレッドシートの内容を反映） ---------- */
-      const syncWithGAS = async ({ silent = false } = {}) => {
-        if (syncingRef.current) return;
+      const syncWithGAS = ({ silent = false } = {}) => {
+        if (syncingRef.current) return syncingRef.current;
         if (!gasConfigured()) { if (!silent) gasReady(); return; }
 
-        syncingRef.current = true;
+        editedDuringSync.current.clear();
         setSyncing(true);
+        syncingRef.current = runSync(silent).finally(() => {
+          lastSyncAt.current = Date.now();
+          syncingRef.current = null;
+          setSyncing(false);
+        });
+        return syncingRef.current;
+      };
+      syncFnRef.current = syncWithGAS;
+
+      const runSync = async (silent) => {
         try {
           // 1) この端末の未送信分を先に送る
           let pushed = 0;
           for (const [date, token] of Object.entries(pendingRef.current)) {
             if (token.startsWith('delete:')) {
-              await gasPost({ action: 'deleteRecord', date });
+              await sendRecord({ action: 'deleteRecord', date }, token);
             } else {
               const e = entriesRef.current.find(x => x.date === date);
-              if (e) await gasPost({ action: 'saveRecord', ...e });
+              if (!e) { clearPending(date, token); continue; }
+              await sendRecord({ action: 'saveRecord', ...e }, token);
             }
-            clearPending(date, token);
             pushed++;
           }
 
@@ -871,17 +983,26 @@
           const json = await res.json();
           if (json.status !== 'ok') throw new Error(json.message || '取得に失敗しました');
 
-          const remote  = Array.isArray(json.entries) ? json.entries : [];
+          if (!Array.isArray(json.entries)) throw new Error('勤務記録を読み取れませんでした');
+          const remote  = json.entries;
           const deleted = Array.isArray(json.deleted) ? json.deleted : [];
-          const result  = mergeRemote(entriesRef.current, remote, pendingRef.current, deleted);
+          // 取得中に送信が完了した編集・削除も、古い応答で戻さない
+          const protectedDates = { ...pendingRef.current };
+          editedDuringSync.current.forEach(date => { protectedDates[date] = true; });
+          const result = mergeRemote(entriesRef.current, remote, protectedDates, deleted);
           const changed = result.added + result.updated + result.removed;
           if (changed > 0) {
             entriesRef.current = result.entries;
             setEntries(result.entries);
           }
-          setLastSync({ at: new Date(), added: result.added, updated: result.updated, removed: result.removed, pushed });
-          await applyArrivals().catch(() => {}); // 到着・出発の反映に失敗しても同期は成功とする
-          if (changed > 0) {
+          let applied = 0, punchError = false;
+          try { applied = await applyArrivals(deleted); } catch { punchError = true; }
+          setLastSync({ at: new Date(), added: result.added, updated: result.updated, removed: result.removed, pushed, punchError });
+          if (punchError) {
+            if (!silent) showToast('勤務記録を同期しましたが、到着・出発を確認できませんでした', 'error');
+          } else if (applied) {
+            showToast(`会社の到着・出発から ${applied} 日分を保存しました`);
+          } else if (changed > 0) {
             showToast(`スプレッドシートから${changed}件を反映しました`);
           } else if (!silent) {
             showToast('最新の状態です', 'info');
@@ -889,63 +1010,37 @@
         } catch (err) {
           setLastSync({ at: new Date(), error: String(err.message || err) });
           if (!silent) showToast(`同期に失敗しました: ${err.message || err}`, 'error');
-        } finally {
-          lastSyncAt.current = Date.now();
-          syncingRef.current = false;
-          setSyncing(false);
         }
       };
-      syncFnRef.current = syncWithGAS;
 
       /* ---------- ショートカットの到着・出発を、出社の日の始業・終業に反映（同期のたびに直近14日分） ---------- */
-      const applyArrivals = async () => {
+      const applyArrivals = async (deleted) => {
         const PU = window.KintaiPunch;
-        if (!PU || typeof PU.planArrivals !== 'function' || !gasConfigured()) return;
-        const today = getNow().date;
-        const cur   = getCurrentReportMonth();
-        const d14   = new Date(); d14.setDate(d14.getDate() - 14);
-        const from  = `${d14.getFullYear()}-${pad(d14.getMonth() + 1)}-${pad(d14.getDate())}`;
-        // 締め日をまたぐ直後は前の月度の打刻も読む
-        const months = [cur];
-        if (from < getReportPeriod(cur).startDate) {
-          const [y, m] = cur.split('-').map(Number);
-          months.unshift(m === 1 ? `${y - 1}-12` : `${y}-${pad(m - 1)}`);
-        }
-        let punches = [];
-        try {
-          for (const month of months) {
-            const url = `${gasUrl.trim()}?action=getPunches&month=${month}&key=${encodeURIComponent(accessKey.trim())}`;
-            const res = await fetch(url, { method: 'GET', redirect: 'follow' });
-            if (!res.ok) return;
-            const json = await res.json();
-            if (json.status !== 'ok' || !Array.isArray(json.punches)) return;
-            punches = punches.concat(json.punches);
-          }
-        } catch { return; } // 取得できなければ次の同期で
-        let marks = {};
-        try { marks = JSON.parse(localStorage.getItem(AUTO_PUNCH_KEY) || '{}') || {}; } catch {}
-        const plan = PU.planArrivals({ entries: entriesRef.current, punches, range: { from, to: today }, marks });
-        // 古い印は捨てる
-        const kept = {};
-        Object.keys(plan.marks).forEach(k => { if (k >= from) kept[k] = plan.marks[k]; });
-        try { localStorage.setItem(AUTO_PUNCH_KEY, JSON.stringify(kept)); } catch {}
-        if (plan.changes.length === 0) return;
+        const range = PU.arrivalRange(Date.now());
+        // 締め日をまたぐときは両方の月度が揃ってから反映する
+        const months = new Set([toReportMonth(range.from), toReportMonth(range.to)]);
+        const punches = [];
+        for (const month of months) punches.push(...await fetchPunches(month));
+        const plan = PU.planArrivals({
+          entries: entriesRef.current, deleted, range, marks: readAutoTimes(),
+          punches: punches.filter(p => p && !editedDuringSync.current.has(p.date) && !pendingRef.current[p.date]),
+        });
+        try { localStorage.setItem(AUTO_PUNCH_KEY, JSON.stringify(plan.marks)); } catch {}
+        if (plan.changes.length === 0) return 0;
 
         let next = entriesRef.current;
-        const msgs = [];
+        const firstId = nextEntryId(next);
         plan.changes.forEach((c, i) => {
           const e = c.entry;
-          const entry = { ...e, actualMins: (e.startTime && e.endTime && e.startTime !== e.endTime) ? calcActualMins(e.startTime, e.endTime, e.breakTime) : 0,
-                          deemedMins: getDeemedMins(e.category), id: e.id || Date.now() + i };
+          const entry = { ...e, actualMins: calcActualMins(e.startTime, e.endTime, e.breakTime),
+                          deemedMins: getDeemedMins(e.category), id: e.id || firstId + i };
           next = c.isNew ? [...next, entry].sort((a, b) => a.date.localeCompare(b.date))
                          : next.map(x => x.date === entry.date ? entry : x);
           pushRecord('save', { action: 'saveRecord', ...entry });
-          const parts = c.fields.map(f => f === 'startTime' ? `始業 ${entry.startTime}` : `終業 ${entry.endTime}`);
-          msgs.push(`${entry.date.slice(5).replace('-', '/')} の${parts.join('・')}`);
         });
         entriesRef.current = next;
         setEntries(next);
-        showToast(`会社の到着・出発から ${msgs.join('、')} を保存しました`);
+        return plan.changes.length;
       };
 
       /* 起動時と、アプリに戻ってきたとき（30秒以上空いたら）に自動同期 */
@@ -962,12 +1057,17 @@
 
       /* ---------- 開始・終了報告（打刻ログへの追記と Chatwork 投稿を1回で送り、成功したらその日の記録を自動保存） ---------- */
       const sendChatwork = async (type) => {
-        if (!gasReady()) return;
+        if (sendingPunch || !gasReady()) return;
         const PU      = window.KintaiPunch;
-        // 始業と終業が同じ（同じ30分のうちに開始・終了を押した）ときは、日をまたいだとみなさず実働0にする
-        const workMins = (x) => (x.startTime && x.startTime === x.endTime) ? 0 : calcActualMins(x.startTime, x.endTime, x.breakTime);
+        if (!PU) { showToast('打刻機能を読み込めませんでした。画面を再読み込みしてください', 'error'); return; }
+        const workMins = (x) => calcActualMins(x.startTime, x.endTime, x.breakTime);
         const nowMs   = Date.now();
-        const plan    = PU.planPunch({ type, nowMs, entries, location: form.location, tasks: selectedTasks });
+        const punch = { type, nowMs, location: form.location, tasks: selectedTasks };
+        // 起動直後の報告でも、年休・欠勤や別端末の記録を先に確認する。時刻は押した瞬間のまま。
+        setSendingPunch(true);
+        if (syncingRef.current) await syncingRef.current;
+        const before = entriesRef.current;
+        let plan = PU.planPunch({ ...punch, entries: before });
         const tasksStr = selectedTasks.length > 0 ? selectedTasks.join(', ') : '記載なし';
         const loc      = (plan.entry && plan.entry.location) || form.location || 'リモート';
         let message;
@@ -986,46 +1086,50 @@
         } catch (err) {
           showToast(`送信に失敗: ${err.message}`, 'error');
           return;
+        } finally {
+          setSendingPunch(false);
         }
+        // 送信中に同期で届いた同日の記録を残し、押した時刻で反映し直す
+        if (before !== entriesRef.current) plan = PU.planPunch({ ...punch, entries: entriesRef.current });
         const label = type === 'start' ? '開始' : '終了';
-        const sent  = chatworkPost ? `${label}報告を送信し` : `${label}を打刻し（Chatwork には未投稿）`;
-        if (plan.skipped) { showToast(`${sent}ました。${plan.skipped}`, 'error'); return; }
+        const sent  = chatworkPost ? `${label}報告を送信しました` : `${label}を打刻しました（Chatwork には未投稿）`;
+        if (plan.skipped) { showToast(`${sent}。${plan.skipped}`, 'error'); return; }
 
         const actualMins = workMins(plan.entry);
         const entry = { ...plan.entry, actualMins, deemedMins: getDeemedMins(plan.entry.category),
-                        id: plan.entry.id || Date.now() };
-        setEntries(prev => plan.isNew
-          ? [...prev, entry].sort((a, b) => a.date.localeCompare(b.date))
-          : prev.map(e => e.date === entry.date ? entry : e));
+                        id: plan.entry.id || nextEntryId(entriesRef.current) };
+        forgetAutoTimes(entry.date, [type === 'start' ? 'startTime' : 'endTime']);
+        const next = plan.isNew
+          ? [...entriesRef.current, entry].sort((a, b) => a.date.localeCompare(b.date))
+          : entriesRef.current.map(e => e.date === entry.date ? entry : e);
+        entriesRef.current = next;
+        setEntries(next);
         pushRecord('save', { action: 'saveRecord', ...entry });
-        // 同じ日をフォームで開いていれば、保存した内容に合わせる
-        if (form.date === entry.date) {
+        // 送信を待つ間に別の日を開いたり入力を変えたりした場合は、編集中の内容を保つ
+        if (formRef.current === form && form.date === entry.date && (!editingId || editingId === entry.id)) {
           setForm(prev => ({ ...prev, startTime: entry.startTime, endTime: entry.endTime, location: entry.location }));
           if (!editingId) setEditingId(entry.id);
         }
         const t = type === 'start' ? entry.startTime : entry.endTime;
-        showToast(`${sent}、${entry.date.slice(5).replace('-', '/')} の${type === 'start' ? '始業' : '終業'}を ${t} で保存しました`);
+        showToast(`${sent}。${entry.date.slice(5).replace('-', '/')} の${type === 'start' ? '始業' : '終業'}を ${t} で保存しました`);
       };
 
       /* ---------- 打刻ログの取得（照合パネル用） ---------- */
       const [punchData, setPunchData] = useState(null); // { month, punches } | { month, error }
       useEffect(() => {
-        if (tab !== 'list' || !gasConfigured()) return;
+        setPunchData(null);
+        if (tab !== 'list' || !gasConfigured() || syncing || sendingPunch) return;
         let cancelled = false;
         (async () => {
           try {
-            const url = `${gasUrl.trim()}?action=getPunches&month=${reportMonth}&key=${encodeURIComponent(accessKey.trim())}`;
-            const res = await fetch(url, { method: 'GET', redirect: 'follow' });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const json = await res.json();
-            if (json.status !== 'ok') throw new Error(json.message || '取得に失敗しました');
-            if (!cancelled) setPunchData({ month: reportMonth, punches: Array.isArray(json.punches) ? json.punches : [] });
+            const punches = await fetchPunches(reportMonth);
+            if (!cancelled) setPunchData({ month: reportMonth, punches });
           } catch (err) {
             if (!cancelled) setPunchData({ month: reportMonth, error: String(err.message || err) });
           }
         })();
         return () => { cancelled = true; };
-      }, [tab, reportMonth, gasUrl, accessKey]);
+      }, [tab, reportMonth, gasUrl, accessKey, syncing, sendingPunch]);
 
       /* ---------- 成果物管理 ---------- */
       const addDeliverable = () => {
@@ -1543,18 +1647,18 @@
                     開始・終了報告
                   </h2>
                   <div className="grid grid-cols-2 gap-3">
-                    <button onClick={() => sendChatwork('start')}
-                      className="bg-teal-500 hover:bg-teal-600 active:bg-teal-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-teal-100">
+                    <button onClick={() => sendChatwork('start')} disabled={sendingPunch}
+                      className="bg-teal-500 hover:bg-teal-600 active:bg-teal-700 disabled:opacity-50 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-teal-100">
                       <i className="fa-solid fa-circle-play mr-1.5"></i>開始報告
                     </button>
-                    <button onClick={() => sendChatwork('end')}
-                      className="bg-orange-500 hover:bg-orange-600 active:bg-orange-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-orange-100">
+                    <button onClick={() => sendChatwork('end')} disabled={sendingPunch}
+                      className="bg-orange-500 hover:bg-orange-600 active:bg-orange-700 disabled:opacity-50 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-orange-100">
                       <i className="fa-solid fa-circle-stop mr-1.5"></i>終了報告
                     </button>
                   </div>
                   <p className="text-xs text-slate-400">
                     <i className="fa-solid fa-circle-info mr-1"></i>
-                    押した時刻を打刻として記録し、その日の始業・終業を保存します。作業内容を選択してから押してください。
+                    {sendingPunch ? '打刻を送信しています…' : '押した時刻を打刻として記録し、その日の始業・終業を保存します。作業内容を選択してから押してください。'}
                   </p>
                   <label className="flex items-center gap-2 text-xs text-slate-600">
                     <input type="checkbox" checked={chatworkPost} onChange={e => saveChatworkPost(e.target.checked)} />
@@ -1622,11 +1726,11 @@
                               </button>
                             </div>
                           </div>
-                          {!isTimeOff(entry.category) && entry.startTime && (
+                          {!isTimeOff(entry.category) && (entry.startTime || entry.endTime) && (
                             <div className="mt-2 flex items-center gap-4 text-sm">
                               <span className="text-slate-500 tabular-nums">
                                 <i className="fa-regular fa-clock text-slate-300 mr-1"></i>
-                                {entry.startTime} ～ {entry.endTime}
+                                {entry.startTime || '—'} ～ {entry.endTime || '—'}
                               </span>
                               <span className="font-bold text-slate-700 tabular-nums">
                                 実働 {minsToHHMM(entry.actualMins || 0)}
@@ -2127,6 +2231,9 @@
                           追加 {lastSync.added}件 / 更新 {lastSync.updated}件 / 削除 {lastSync.removed}件
                           {lastSync.pushed > 0 && ` / 未送信分 ${lastSync.pushed}件を送信`}
                         </div>
+                        {lastSync.punchError && (
+                          <p className="mt-1 text-amber-800">到着・出発を確認できませんでした。次の同期で再確認します。</p>
+                        )}
                       </div>
                     )
                   )}
