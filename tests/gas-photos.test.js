@@ -1,4 +1,4 @@
-// 手元のGASコードを架空の設定と通信先で動かし、写真の応答と再送対象を確認する。
+// 手元のGASコードを架空の設定と通信先で動かし、写真と月次報告の宛先・結果を確認する。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
@@ -10,8 +10,11 @@ const photo = { action: 'uploadFile', key: 'mock', fileName: 'sample.jpg', mimeT
   base64Data: 'AQID', message: '架空の画像' };
 
 const trial = { CHATWORK_PHOTO_TOKEN: 'mockPhoto', CHATWORK_PHOTO_TEST_ROOM_ID: '456' };
+const monthly = { ...trial, CHATWORK_MONTHLY_TEST_ROOM_ID: '789' };
+const report = { action: 'notify', message: '【架空の月次報告】\n[成果物]\n動画と説明\nhttps://example.invalid/a?x=1&y=2' };
 
-function app({ missing, result = 200, oversized = false, props = {}, members = () => [{}] } = {}) {
+function app({ missing, result = 200, oversized = false, props = {}, members = () => [{}],
+  messageCode = result, messageBody = '{"message_id":"123"}' } = {}) {
   const calls = [], logs = [];
   const settings = { ACCESS_KEY: 'mock', CHATWORK_TOKEN: 'mock', CHATWORK_ROOM_ID: '123', ...props };
   const sandbox = vm.createContext({
@@ -33,15 +36,97 @@ function app({ missing, result = 200, oversized = false, props = {}, members = (
       if (url.endsWith('/members')) {
         return { getResponseCode: () => result, getContentText: () => JSON.stringify(members()) };
       }
+      if (url.endsWith('/messages')) {
+        if (messageCode === 'timeout') throw new Error('private detail');
+        return { getResponseCode: () => messageCode, getContentText: () => messageBody };
+      }
       return { getResponseCode: () => result, getContentText: () => 'private detail' };
     } },
   });
   vm.runInContext(code, sandbox);
   return {
-    calls, logs, check: () => sandbox.checkPhotoTestRoom(),
+    calls, logs, check: () => sandbox.checkPhotoTestRoom(), checkMonthly: () => sandbox.checkMonthlyTestRoom(),
+    punchMessage: message => sandbox.sendChatwork(message),
     send: patch => sandbox.doPost({ postData: { contents: JSON.stringify({ ...photo, ...patch }) } }),
   };
 }
+
+test('月次報告の接続確認では投稿しない。写真・打刻とは別のテスト先だけに本文を1通送る', () => {
+  const gas = app({ props: monthly });
+  gas.checkMonthly();
+  assert.deepEqual(gas.logs, ['月報テスト接続 ready']);
+  assert.deepEqual(gas.calls.map(c => c.options.method), ['get']);
+  assert.deepEqual(gas.send({ ...report, roomId: '999', trial: false }), { status: 'ok', posted: true });
+  assert.equal(gas.send().uploaded, true);
+  gas.punchMessage('打刻例');
+  assert.deepEqual(gas.calls.map(c => c.url.split('/rooms/')[1]),
+    ['789/members', '789/members', '789/messages', '456/members', '456/files', '123/messages']);
+  const post = gas.calls[2].options;
+  assert.equal(post.method, 'post');
+  assert.equal(post.followRedirects, false);
+  assert.equal(post.muteHttpExceptions, true);
+  assert.deepEqual(Object.keys(post.payload), ['body']);
+  assert.equal(post.payload.body, report.message);
+  assert.equal(post.headers['X-ChatWorkToken'], 'mockPhoto');
+  assert.equal(gas.calls[5].options.headers['X-ChatWorkToken'], 'mock');
+});
+
+test('月次報告の未設定、二重指定、無効な宛先、認証・本文の不備は送信前に止める', () => {
+  for (const props of [
+    { ...trial, CHATWORK_TOKEN: null }, { CHATWORK_ROOM_ID: null }, { ...monthly, CHATWORK_PHOTO_TOKEN: null },
+    { ...monthly, CHATWORK_MONTHLY_TEST_ROOM_ID: '' }, { ...monthly, CHATWORK_MONTHLY_TEST_ROOM_ID: '789/other' },
+    { ...monthly, CHATWORK_MONTHLY_ROOM_ID: '123' }, { ...monthly, CHATWORK_MONTHLY_ROOM_ID: '' },
+  ]) {
+    const gas = app({ props });
+    assert.equal(gas.send(report).code, 'notConfigured');
+    assert.equal(gas.calls.length, 0);
+  }
+  const gas = app({ props: monthly });
+  assert.equal(gas.send({ ...report, key: '' }).status, 'error');
+  for (const message of [null, ' ', 123, 'あ'.repeat(65536)]) {
+    assert.equal(gas.send({ ...report, message }).code, 'invalidMessage');
+  }
+  assert.equal(gas.calls.length, 0);
+});
+
+test('月次報告のテスト先が1人と確認できない、または認証が切れた場合は投稿しない', () => {
+  for (const options of [{ members: () => [{}, {}] }, { members: () => [] }, { result: 401 },
+    { result: 403 }, { result: 429 }, { result: 'timeout' }]) {
+    const gas = app({ props: monthly, ...options });
+    assert.equal(gas.send(report).status, 'error');
+    assert.deepEqual(gas.calls.map(c => c.options.method), ['get']);
+    assert.deepEqual(gas.logs, []);
+  }
+});
+
+test('月次報告はHTTP 200と投稿IDの両方で成功と判定。拒否と成否不明を区別し自動再送しない', () => {
+  for (const [messageCode, messageBody, status] of [
+    [200, '{"message_id":"123"}', 'ok'], [200, '{"message_id":123}', 'ok'],
+    [200, 'private detail', 'unknown'], [200, '{}', 'unknown'], [200, '{"message_id":[1]}', 'unknown'],
+    [400, '', 'error'], [401, '', 'error'], [403, '', 'error'], [429, '', 'error'],
+    [302, '', 'unknown'], [408, '', 'unknown'], [503, '', 'unknown'], ['timeout', '', 'unknown'],
+  ]) {
+    const gas = app({ props: monthly, messageCode, messageBody });
+    const response = gas.send(report);
+    assert.equal(response.status, status);
+    assert.equal(response.posted, status === 'ok' ? true : undefined);
+    if (messageCode === 429) assert.equal(response.code, 'rateLimited');
+    assert.deepEqual(gas.calls.map(c => c.options.method), ['get', 'post']);
+    assert.doesNotMatch(JSON.stringify(response), /private detail|message_id|mockPhoto|789/);
+    assert.deepEqual(gas.logs, []);
+  }
+});
+
+test('月次報告の通常用の宛先だけを変えても写真と打刻の宛先は変わらない', () => {
+  const gas = app({ props: { ...trial, CHATWORK_MONTHLY_ROOM_ID: '789' } });
+  gas.checkMonthly();
+  assert.deepEqual(gas.logs, ['月報テスト接続 notTrial']);
+  assert.equal(gas.send({ ...report, message: 'あ'.repeat(65535) }).posted, true);
+  assert.equal(gas.send().uploaded, true);
+  gas.punchMessage('開始');
+  assert.deepEqual(gas.calls.map(c => c.url.split('/rooms/')[1]),
+    ['789/messages', '456/members', '456/files', '123/messages']);
+});
 
 test('写真専用の設定が途中・不正・送信先が二重なら、文字通知の宛先にも送らない', () => {
   for (const props of [

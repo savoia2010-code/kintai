@@ -4,10 +4,12 @@
  * スクリプトプロパティ設定:
  *   SPREADSHEET_ID   : 連携するスプレッドシートのID
  *   WORKER_NAME      : シート名に使う名前（例: 山田）
- *   CHATWORK_TOKEN / CHATWORK_ROOM_ID : 文字通知用。写真専用設定がなければ写真にも使用
- *   CHATWORK_PHOTO_TOKEN : 写真専用。下記の送信先をどちらか1つだけ指定
+ *   CHATWORK_TOKEN / CHATWORK_ROOM_ID : 打刻用。個別設定のない月次報告・写真にも使用
+ *   CHATWORK_PHOTO_TOKEN : 写真・月次報告の個別設定用。宛先は用途ごとに1つだけ指定
  *   CHATWORK_PHOTO_TEST_ROOM_ID : 1名だけのチャットで写真を試すとき
  *   CHATWORK_PHOTO_ROOM_ID : 通常の写真送信先
+ *   CHATWORK_MONTHLY_TEST_ROOM_ID : 1名だけのチャットで月次報告を試すとき
+ *   CHATWORK_MONTHLY_ROOM_ID : 通常の月次報告の送信先
  *   ACCESS_KEY       : アプリからの読み書きに必要な合言葉（doGet / doPost 共通）
  *   DELETED_DATES    : （自動管理・手で編集しない）アプリで削除した日付の記録。他の端末に削除を伝えるために使う
  *
@@ -40,12 +42,12 @@ function doPost(e) {
 
     if      (data.action === 'saveRecord')   { saveRecord(data);                                                        }
     else if (data.action === 'deleteRecord') { deleteRecord(data);                                                       }
-    else if (data.action === 'notify')       { sendChatwork(data.message);                                               }
+    else if (data.action === 'notify')       { return respond(sendMonthlyReport_(data.message));                          }
     else if (data.action === 'photoStatus') {
       // 写真を端末から送る前に利用可否だけを返す。接続情報は返さない。
-      const settings = photoSettings_();
+      const settings = chatworkSettings_('PHOTO');
       if (settings) {
-        const failure = photoRoomError_(settings);
+        const failure = chatworkRoomError_(settings);
         if (failure) return respond(failure);
       }
       return respond({ status: 'ok', configured: !!settings });
@@ -93,7 +95,7 @@ function getSpreadsheet() {
 }
 
 // ============================================================
-// Chatwork 通知
+// 打刻の通知。写真・月次報告の設定を変更しても打刻の投稿先は変えない。
 // ============================================================
 
 function sendChatwork(message) {
@@ -112,23 +114,25 @@ function sendChatwork(message) {
 }
 
 // ============================================================
-// Chatwork ファイルアップロード
+// 写真と月次報告。用途はサーバー側で固定し、リクエストの宛先は使わない。
 // ============================================================
 
-function photoSettings_() {
+function chatworkSettings_(kind) {
   const props = PropertiesService.getScriptProperties();
-  const photoToken = props.getProperty('CHATWORK_PHOTO_TOKEN');
-  const trial = props.getProperty('CHATWORK_PHOTO_TEST_ROOM_ID');
-  const normal = props.getProperty('CHATWORK_PHOTO_ROOM_ID');
+  const prefix = 'CHATWORK_' + kind;
+  const trial = props.getProperty(prefix + '_TEST_ROOM_ID');
+  const normal = props.getProperty(prefix + '_ROOM_ID');
   // 専用設定が途中でも旧送信先には戻さない。試験用と通常用が両方ある場合も停止。
-  const dedicated = photoToken != null || trial != null || normal != null;
   if (trial != null && normal != null) return null;
-  const token = ((dedicated ? photoToken : props.getProperty('CHATWORK_TOKEN')) || '').trim();
+  const dedicated = trial != null || normal != null;
+  const shared = props.getProperty('CHATWORK_PHOTO_TOKEN');
+  if (kind === 'PHOTO' && shared != null && !dedicated) return null;
+  const token = ((dedicated ? shared : props.getProperty('CHATWORK_TOKEN')) || '').trim();
   const roomId = ((dedicated ? trial ?? normal : props.getProperty('CHATWORK_ROOM_ID')) || '').trim();
   return token && /^[1-9]\d*$/.test(roomId) ? { token, roomId, trial: trial != null } : null;
 }
 
-function photoRoomStatus_(settings) {
+function chatworkRoomStatus_(settings) {
   if (!settings) return 'notConfigured';
   if (!settings.trial) return 'ready';
   try {
@@ -152,22 +156,63 @@ function photoRoomStatus_(settings) {
   }
 }
 
-function photoRoomError_(settings) {
-  const status = photoRoomStatus_(settings);
+function chatworkRoomError_(settings) {
+  const status = chatworkRoomStatus_(settings);
   if (status === 'ready') return null;
-  return { status: 'error', code: status === 'rateLimited' ? 'rateLimited' : 'rejected',
-    message: '写真テスト用のチャットを確認できないため送信を中止しました' };
+  if (status === 'rateLimited') return { status: 'error', code: 'rateLimited', message: '時間をおいて送信してください' };
+  return { status: 'error', code: 'rejected', message: 'テスト用チャットの参加者が1名か確認できないため送信を中止しました' };
 }
 
 // エディタからの接続確認専用。投稿せず、設定値・応答本文は出力しない。
 function checkPhotoTestRoom() {
-  const settings = photoSettings_();
-  console.log('写真テスト接続 ' + (settings && !settings.trial ? 'notTrial' : photoRoomStatus_(settings)));
+  const settings = chatworkSettings_('PHOTO');
+  console.log('写真テスト接続 ' + (settings && !settings.trial ? 'notTrial' : chatworkRoomStatus_(settings)));
+}
+
+function checkMonthlyTestRoom() {
+  const settings = chatworkSettings_('MONTHLY');
+  console.log('月報テスト接続 ' + (settings && !settings.trial ? 'notTrial' : chatworkRoomStatus_(settings)));
+}
+
+// 公開中のアプリの notify は、対象月の勤務集計と成果物一覧を1通の本文で受け取る。
+function sendMonthlyReport_(message) {
+  if (typeof message !== 'string' || !message.trim() || Array.from(message).length > 65535) {
+    return { status: 'error', code: 'invalidMessage', message: '月次報告は1〜65,535文字で入力してください' };
+  }
+  const settings = chatworkSettings_('MONTHLY');
+  if (!settings) {
+    return { status: 'error', code: 'notConfigured', message: '月次報告のChatwork送信設定を確認してください' };
+  }
+  const failure = chatworkRoomError_(settings);
+  if (failure) return failure;
+  try {
+    const response = UrlFetchApp.fetch(`https://api.chatwork.com/v2/rooms/${settings.roomId}/messages`, {
+      method: 'post',
+      headers: { 'X-ChatWorkToken': settings.token },
+      payload: { body: message },
+      muteHttpExceptions: true,
+      followRedirects: false,
+    });
+    const code = response.getResponseCode();
+    if (code === 200) {
+      const id = JSON.parse(response.getContentText()).message_id;
+      if ((typeof id === 'string' || typeof id === 'number') && /^[1-9]\d*$/.test(String(id))) {
+        return { status: 'ok', posted: true };
+      }
+    }
+    if (code === 429) return { status: 'error', code: 'rateLimited', message: '時間をおいて送信してください' };
+    if (code >= 400 && code < 500 && code !== 408) {
+      return { status: 'error', code: 'rejected', message: 'Chatworkが月次報告を受け付けませんでした' };
+    }
+  } catch (err) {
+    // 投稿済みの可能性がある。応答本文や例外は表示せず、自動再送もしない。
+  }
+  return { status: 'unknown', message: '再送の前にChatworkで月次報告の有無を確認してください' };
 }
 
 function uploadFileToChatwork(base64Data, fileName, mimeType, message) {
   // 送信先はサーバーの設定のみ。アプリからルームIDを指定させない。
-  const settings = photoSettings_();
+  const settings = chatworkSettings_('PHOTO');
   if (!settings) {
     return { status: 'error', code: 'notConfigured', message: 'Chatworkの送信設定がありません' };
   }
@@ -183,7 +228,7 @@ function uploadFileToChatwork(base64Data, fileName, mimeType, message) {
   }
 
   // 最初の確認後や連続送信中に参加者が増えた場合も、次の写真を送らない。
-  const failure = photoRoomError_(settings);
+  const failure = chatworkRoomError_(settings);
   if (failure) return failure;
 
   // HTTP 200 のときだけ受け付け済みとする。APIの応答本文や例外には接続先などが
