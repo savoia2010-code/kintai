@@ -143,57 +143,96 @@
     return pages;
   }
 
-  // 既存のhtml2pdfを使い、各ページのJPEGをそのまま全面に埋め込む。
-  // 確認画面も同じJPEGを使う。iPhoneでも長大な1枚のcanvasや外部PDFビューアは不要。
-  async function makePdf(source, fileName, signal) {
+  let jobNumber = 0;
+
+  // html2canvasは対象外の写真も含めて文書を複製し、WebKitでは画像の準備を待つ。
+  // 用紙を載せたオーバーレイだけを残す。アイコン用の外部CSSも勤務表には不要。
+  function ignoreForPaper(element, overlay) {
+    return (element.parentNode === document.body && element !== overlay) ||
+      element.tagName === 'IMG' || element.tagName === 'LINK';
+  }
+
+  // Safariでページを拡大すると、複製先の用紙だけが大きくなり、右端と下端が切れることがある。
+  // 実測に差がある場合だけ、複製先の用紙をCSSで指定した幅に戻す。
+  function fitClonedPaper(doc) {
+    const box = doc.querySelector('.html2pdf__container');
+    if (!box || !doc.defaultView) return;
+    const width = box.getBoundingClientRect().width;
+    const expected = parseFloat(doc.defaultView.getComputedStyle(box).width);
+    if (width > 0 && expected > 0 && Math.abs(width - expected) > 1) {
+      box.style.zoom = String(expected / width);
+    }
+  }
+
+  // A4ごとに同じJPEGを確認画面とPDFに使う。閉じた時と時間切れの時は、
+  // ライブラリの処理が応答しなくても待機を終え、この作成分の作業領域を片付ける。
+  async function makePdf(source, fileName, signal, { onProgress, light = false } = {}) {
+    if (signal?.aborted) return;
     if (!root.html2pdf) throw new Error('PDF機能を読み込めません。アプリを開き直してください。');
+    const jobId = String(++jobNumber);
     const host = document.createElement('div');
     host.style.cssText = 'position:fixed;left:-10000px;top:0;pointer-events:none';
     host.setAttribute('aria-hidden', 'true');
     host.setAttribute('data-html2canvas-ignore', '');
     document.body.appendChild(host);
     const jsPDF = { unit: 'mm', format: 'a4', orientation: 'portrait' };
+    let stop;
+    const stopped = new Promise((_, reject) => { stop = reject; });
+    const wait = work => Promise.race([work, stopped]);
+    const cancel = () => stop(new Error('PDFの作成を中止しました。'));
+    const timer = setTimeout(() => stop(new Error('PDFの作成が20秒以内に完了しませんでした。')), 20000);
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
-      // タブを開いた直後も、スタイルとフォントが反映されてから高さを測る。
-      await new Promise(requestAnimationFrame);
-      await document.fonts.ready;
-      if (signal?.aborted) return;
+      // 画面のスタイル更新を一度待つ。用紙内は端末の標準フォントだけで描画する。
+      await wait(new Promise(resolve => setTimeout(resolve, 0)));
       const pages = paginate(host, source);
       const blank = document.createElement('canvas');
       blank.width = blank.height = 8;
-      const pdf = await root.html2pdf().set({ jsPDF }).from(blank).toPdf().get('pdf');
+      // 0.10.1 の自動判定ではcanvasまでHTML扱いになり、ここでも画面全体が複製される。
+      const pdf = await wait(root.html2pdf().set({ jsPDF }).from(blank, 'canvas').toPdf().get('pdf'));
       const images = [];
       for (const [i, page] of pages.entries()) {
         if (signal?.aborted) return;
+        onProgress?.(i + 1, pages.length);
+        page.dataset.printJob = jobId;
         const footer = document.createElement('div');
         footer.className = 'record-page-number';
         footer.textContent = (i + 1) + ' / ' + pages.length;
         page.appendChild(footer);
-        const job = root.html2pdf().set({ jsPDF, margin: 0, pagebreak: { mode: [] },
-          html2canvas: { scale: 2, scrollX: 0, scrollY: 0, windowWidth: 900, windowHeight: 1200,
-            logging: false } }).from(page).toContainer();
-        const overlay = await job.get('overlay');
-        // 複製用の画面幅は一定。元画面の中央揃えやスクロール位置で印刷範囲がずれないよう原点を固定。
-        Object.assign(overlay.style, { width: '210mm', height: '297mm', right: 'auto', bottom: 'auto' });
-        (await job.get('container')).style.margin = '0';
-        let canvas;
+        let overlay, canvas;
         try {
-          canvas = await job.toCanvas().get('canvas');
-          const jpeg = canvas.toDataURL('image/jpeg', 0.94);
+          const job = root.html2pdf().set({ jsPDF, margin: 0, pagebreak: { mode: [] },
+            html2canvas: { scale: light ? 1.5 : 2, scrollX: 0, scrollY: 0, windowWidth: 900, windowHeight: 1200,
+              ignoreElements: element => ignoreForPaper(element, overlay), onclone: fitClonedPaper,
+              logging: false } }).from(page).toContainer();
+          overlay = await wait(job.get('overlay'));
+          // 印刷範囲が元画面のスクロール位置でずれないよう原点を固定。
+          Object.assign(overlay.style, { width: '210mm', height: '297mm', right: 'auto', bottom: 'auto' });
+          (await wait(job.get('container'))).style.margin = '0';
+          canvas = await wait(job.toCanvas().get('canvas'));
+          const jpeg = canvas.toDataURL('image/jpeg', light ? 0.88 : 0.94);
           if (!jpeg.startsWith('data:image/jpeg;base64,')) throw new Error('PDF用の画像を作成できませんでした。');
           pdf.addPage('a4', 'portrait');
           pdf.addImage(jpeg, 'JPEG', 0, 0, pdf.internal.pageSize.getWidth(), pdf.internal.pageSize.getHeight(), 'sheet' + i);
           images.push(jpeg);
         } finally {
           if (canvas) canvas.width = canvas.height = 0;
-          overlay.remove();
+          overlay?.remove();
         }
       }
       pdf.deletePage(1);
       const file = new File([pdf.output('blob')], fileName, { type: 'application/pdf' });
       return { file, images };
+    } catch (err) {
+      if (signal?.aborted) return;
+      throw err;
     } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
       host.remove();
+      for (const frame of document.querySelectorAll('iframe.html2canvas-container')) {
+        if (frame.contentDocument?.querySelector('[data-print-job="' + jobId + '"]')) frame.remove();
+      }
     }
   }
 

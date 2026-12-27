@@ -22,7 +22,7 @@
   <script src="timeline.js?v=3"></script>
   <script src="work-periods.js?v=2"></script>
   <script src="photos.js?v=2"></script>
-  <script src="monthly.js?v=2"></script>
+  <script src="monthly.js?v=3"></script>
   <!-- 打刻（開始・終了報告の自動保存と、打刻との照合） -->
   <script src="punch.js?v=4"></script>
 
@@ -63,6 +63,7 @@
       box-sizing: border-box; background: white; color: #1e293b;
     }
     .record-paper > * + * { margin-top: 12px; }
+    .record-paper i { display: none; }
     .record-paper [data-summary].grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .record-paper .overflow-x-auto { margin-inline: 0; overflow: visible; }
     .record-paper table { width: 100%; min-width: 0 !important; table-layout: fixed; }
@@ -1367,6 +1368,8 @@
       const [destination, setDestination] = useState(null);
       const [pdf, setPdf] = useState(null);
       const [pdfError, setPdfError] = useState('');
+      const [pdfAttempt, setPdfAttempt] = useState(0);
+      const [pageProgress, setPageProgress] = useState('');
       const [includePdf, setIncludePdf] = useState(true);
       const [zoom, setZoom] = useState(1);
       const [sending, setSending] = useState(false);
@@ -1381,7 +1384,6 @@
       useEffect(() => {
         const controller = new AbortController();
         const { signal } = controller;
-        let url;
         if (!configured) {
           setError('送信するには「設定」でGASの接続を設定してください。');
         } else {
@@ -1392,24 +1394,53 @@
             if (!signal.aborted) setError(err.rejected ? err.message : '送信先を確認できません。通信とGASの設定をご確認ください。');
           });
         }
-        Monthly.makePdf(paper.current, report.fileName, signal).then(result => {
-          if (!result || signal.aborted) return;
-          url = URL.createObjectURL(result.file);
-          setPdf({ ...result, url });
-          if (result.file.size > Monthly.maxBytes) setPdfError('PDFが5MBを超えています。');
-        }).catch(err => {
-          if (!signal.aborted) setPdfError(err.message || 'PDFを作成できませんでした。');
-        });
         const changed = e => {
           if (e.key === STORAGE_KEY || e.key === DELIVERABLES_KEY || e.key === null) setOtherEdit(true);
         };
         window.addEventListener('storage', changed);
         return () => {
           controller.abort();
-          if (url) URL.revokeObjectURL(url);
           window.removeEventListener('storage', changed);
         };
       }, []);
+
+      // 作り直すときも、確認した月度・本文・宛先を維持する。再試行では用紙の解像度を下げる。
+      useEffect(() => {
+        if (!includePdf) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        let url;
+        Monthly.makePdf(paper.current, report.fileName, signal, {
+          light: pdfAttempt > 0,
+          onProgress: (page, total) => { if (!signal.aborted) setPageProgress(page + ' / ' + total + 'ページ'); },
+        }).then(result => {
+          if (signal.aborted) return;
+          if (!result?.file?.size || !result.images?.length) throw new Error('PDFを作成できませんでした。');
+          url = URL.createObjectURL(result.file);
+          setPdf({ ...result, url });
+          if (result.file.size > Monthly.maxBytes) setPdfError('PDFが5MBを超えています。');
+        }).catch(err => {
+          if (!signal.aborted) setPdfError(err?.message || 'PDFを作成できませんでした。');
+        });
+        return () => {
+          controller.abort();
+          if (url) URL.revokeObjectURL(url);
+        };
+      }, [includePdf, pdfAttempt]);
+
+      useEffect(() => {
+        if (!includePdf || !pdf || pdfError || loaded.size === pdf.images.length) return;
+        const timer = setTimeout(() => setPdfError('PDFのプレビューを読み込めませんでした。'), 10000);
+        return () => clearTimeout(timer);
+      }, [includePdf, pdf, pdfError, loaded.size]);
+
+      const resetPdf = () => {
+        setPdf(null);
+        setPdfError('');
+        setPageProgress('');
+        setZoom(1);
+        setLoaded(new Set());
+      };
 
       const issue = error || (otherEdit ? '別の画面で記録が変わりました。アプリを開き直して最新の内容を確認してください。' :
         stale ? '確認中に記録が変わりました。いったん閉じて最新の内容を確認してください。' :
@@ -1462,13 +1493,21 @@
                 <input type="checkbox" className="h-5 w-5 accent-teal-700" checked={includePdf}
                   disabled={sending || (!!error && !!destination)} onChange={e => {
                     setIncludePdf(e.target.checked);
-                    setLoaded(new Set());
+                    resetPdf();
                   }} />
                 勤務記録PDFを添付する
               </label>
-              {includePdf && pdfError && <p role="alert" className="p-3 text-sm text-red-700">{pdfError} 添付を外すと本文のみ送れます。</p>}
+              {includePdf && pdfError && <div className="p-3 space-y-2">
+                <p role="alert" className="text-sm text-red-700">{pdfError} 送信していません。</p>
+                <button type="button" disabled={sending || locked.current || stale}
+                  onClick={() => { resetPdf(); setPdfAttempt(n => n + 1); }}
+                  className="w-full rounded-xl bg-blue-600 text-white text-sm font-bold py-3 disabled:opacity-40">
+                  PDFを作り直す（軽量版）
+                </button>
+              </div>}
               {includePdf && !pdf && !pdfError && <div role="status" className="py-8 text-center text-sm text-slate-500">
                 <i className="fa-solid fa-spinner fa-spin mr-1.5"></i>勤務記録PDFを作成中…
+                {pageProgress && <div className="mt-1 tabular-nums">{pageProgress}</div>}
               </div>}
               {includePdf && pdf && <>
                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 border-t border-slate-200">
@@ -1482,6 +1521,9 @@
                     <button className={zoomButton} aria-label="PDFを拡大" disabled={zoom === 3} onClick={() => setZoom(zoom + 0.5)}>＋</button>
                   </div>
                 </div>
+                {!pdfError && loaded.size < pdf.images.length && <p role="status" className="px-3 pb-2 text-sm text-slate-500">
+                  プレビューを読み込み中… {loaded.size} / {pdf.images.length}ページ
+                </p>}
                 <div className="bg-slate-200 overflow-x-auto p-2" tabIndex="0" aria-label="勤務記録PDFの全ページ">
                   <div className="space-y-3" style={{ width: (100 * zoom) + '%' }}>
                     {pdf.images.map((src, i) => <img key={i} src={src} alt={'勤務記録 ' + (i + 1) + 'ページ目'}

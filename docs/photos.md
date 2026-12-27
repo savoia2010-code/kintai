@@ -2,7 +2,7 @@
 
 **思い出すだけなら「入力」、まとめて送る写真を選ぶなら「成果物」** から始めます。どちらも写真を選んだ時点では送信されません。
 
-[アプリを開く](https://savoia2010-code.github.io/kintai/?v=20261227-move) ・ [ホーム画面の更新方法](remote-work.md) ・ [iPhoneで探す初回設定](#iphone)
+[アプリを開く](https://savoia2010-code.github.io/kintai/?v=20261228-pdf) ・ [ホーム画面の更新方法](remote-work.md) ・ [iPhoneで探す初回設定](#iphone)
 
 ## 1　その日と前後の写真を見返す
 
