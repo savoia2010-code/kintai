@@ -14,7 +14,7 @@
  *   DELETED_DATES    : （自動管理・手で編集しない）アプリで削除した日付の記録。他の端末に削除を伝えるために使う
  *
  * 受け付けるアクション:
- *   doPost: saveRecord / deleteRecord / notify / photoStatus / uploadFile / punch（打刻ログへ追記）
+ *   doPost: saveRecord / deleteRecord / monthlyStatus / sendMonthly / notify（旧版） / photoStatus / uploadFile / punch
  *   doGet : getRecords / getPunches（打刻ログの取得）
  *
  * シート命名規則: {WORKER_NAME}/{YY}/{MM}
@@ -43,6 +43,8 @@ function doPost(e) {
     if      (data.action === 'saveRecord')   { saveRecord(data);                                                        }
     else if (data.action === 'deleteRecord') { deleteRecord(data);                                                       }
     else if (data.action === 'notify')       { return respond(sendMonthlyReport_(data.message));                          }
+    else if (data.action === 'monthlyStatus') { return respond(beginMonthlyReview_(data.month));                           }
+    else if (data.action === 'sendMonthly')   { return respond(sendMonthlyReport_(data.message, data));                    }
     else if (data.action === 'photoStatus') {
       // 写真を端末から送る前に利用可否だけを返す。接続情報は返さない。
       const settings = chatworkSettings_('PHOTO');
@@ -174,8 +176,74 @@ function checkMonthlyTestRoom() {
   console.log('月報テスト接続 ' + (settings && !settings.trial ? 'notTrial' : chatworkRoomStatus_(settings)));
 }
 
-// 公開中のアプリの notify は、対象月の勤務集計と成果物一覧を1通の本文で受け取る。
-function sendMonthlyReport_(message) {
+// 確認中は送信先の種別だけを表示する。本文・PDFは預からず、月度と宛先だけを一時的に照合する。
+function monthlyDestination_(month, settings) {
+  return JSON.stringify([month, settings.trial, settings.roomId]);
+}
+
+function beginMonthlyReview_(month) {
+  if (typeof month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    return { status: 'error', code: 'invalidMonth', message: '月度を選び直してください' };
+  }
+  const settings = chatworkSettings_('MONTHLY');
+  if (!settings) return { status: 'error', code: 'notConfigured', message: '月次報告のChatwork送信設定を確認してください' };
+  const failure = chatworkRoomError_(settings);
+  if (failure) return failure;
+  const reviewId = Utilities.getUuid();
+  CacheService.getScriptCache().put('monthly:' + reviewId, monthlyDestination_(month, settings), 21600);
+  return { status: 'ok', trial: settings.trial, reviewId };
+}
+
+// 同じ確認画面からの二重送信を止める。通信中は他の処理のロックを持たない。
+function takeMonthlyReview_(data, settings) {
+  if (typeof data.reviewId !== 'string' || !/^[a-f0-9-]{36}$/i.test(data.reviewId)) return false;
+  const key = 'monthly:' + data.reviewId;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(3000)) return false;
+  try {
+    const cache = CacheService.getScriptCache();
+    if (cache.get(key) !== monthlyDestination_(data.month, settings)) return false;
+    cache.remove(key);
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function monthlyPdfBytes_(data) {
+  const encoded = data.base64Data;
+  if (typeof encoded !== 'string' || encoded.length > 6666668 || encoded.length % 4 !== 0 ||
+      !encoded.startsWith('JVBERi0') || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
+  try {
+    const bytes = Utilities.base64Decode(encoded);
+    if (bytes.length < 16 || bytes.length > 5000000 ||
+        !/^%PDF-\d\.\d/.test(String.fromCharCode(...bytes.slice(0, 8))) ||
+        !/%%EOF\s*$/.test(String.fromCharCode(...bytes.slice(-16)))) return null;
+    return bytes;
+  } catch (err) {
+    return null;
+  }
+}
+
+// UrlFetchAppの自動組み立てでは日本語ファイル名が「????」になる。
+// ファイル名と本文をUTF-8で組み立て、PDFのバイト列をそのまま挟む。
+function monthlyMultipart_(month, message, bytes) {
+  const boundary = 'kintai-' + Utilities.getUuid();
+  const header = '--' + boundary + '\r\n' +
+    'Content-Disposition: form-data; name="message"\r\n' +
+    'Content-Type: text/plain; charset=UTF-8\r\n\r\n' + message + '\r\n' +
+    '--' + boundary + '\r\n' +
+    'Content-Disposition: form-data; name="file"; filename="勤務記録_' + month + '.pdf"\r\n' +
+    'Content-Type: application/pdf\r\n\r\n';
+  const start = Utilities.newBlob(header).getBytes();
+  const end = Utilities.newBlob('\r\n--' + boundary + '--\r\n').getBytes();
+  const payload = start.concat(bytes, end);
+  if (payload.length !== start.length + bytes.length + end.length) throw new Error('PDFの添付に失敗しました');
+  return { contentType: 'multipart/form-data; boundary=' + boundary, payload };
+}
+
+// 旧版のnotifyだけは本文のみ。新版は確認した月度と宛先に対し、添付の有無にかかわらず1投稿。
+function sendMonthlyReport_(message, review) {
   if (typeof message !== 'string' || !message.trim() || Array.from(message).length > 65535) {
     return { status: 'error', code: 'invalidMessage', message: '月次報告は1〜65,535文字で入力してください' };
   }
@@ -183,21 +251,36 @@ function sendMonthlyReport_(message) {
   if (!settings) {
     return { status: 'error', code: 'notConfigured', message: '月次報告のChatwork送信設定を確認してください' };
   }
+  let attachment;
+  if (review) {
+    if (!takeMonthlyReview_(review, settings)) {
+      return { status: 'error', code: 'expired', message: '送信先または確認状態が変わりました。送信済みでないか確認し、画面を開き直してください' };
+    }
+    if (review.includePdf === true) {
+      const bytes = monthlyPdfBytes_(review);
+      if (bytes) attachment = monthlyMultipart_(review.month, message, bytes);
+    }
+    if (!attachment && (review.includePdf !== false || review.base64Data !== undefined)) {
+      return { status: 'error', code: 'invalidFile', message: '勤務記録PDFを読み込めません。上限は5MBです' };
+    }
+  }
   const failure = chatworkRoomError_(settings);
   if (failure) return failure;
   try {
-    const response = UrlFetchApp.fetch(`https://api.chatwork.com/v2/rooms/${settings.roomId}/messages`, {
+    const endpoint = attachment ? 'files' : 'messages';
+    const response = UrlFetchApp.fetch(`https://api.chatwork.com/v2/rooms/${settings.roomId}/${endpoint}`, {
       method: 'post',
       headers: { 'X-ChatWorkToken': settings.token },
-      payload: { body: message },
+      ...(attachment || { payload: { body: message } }),
       muteHttpExceptions: true,
       followRedirects: false,
     });
     const code = response.getResponseCode();
     if (code === 200) {
-      const id = JSON.parse(response.getContentText()).message_id;
+      const result = JSON.parse(response.getContentText());
+      const id = attachment ? result.file_id : result.message_id;
       if ((typeof id === 'string' || typeof id === 'number') && /^[1-9]\d*$/.test(String(id))) {
-        return { status: 'ok', posted: true };
+        return attachment ? { status: 'ok', posted: true, uploaded: true } : { status: 'ok', posted: true };
       }
     }
     if (code === 429) return { status: 'error', code: 'rateLimited', message: '時間をおいて送信してください' };

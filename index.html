@@ -22,6 +22,7 @@
   <script src="timeline.js?v=3"></script>
   <script src="work-periods.js?v=2"></script>
   <script src="photos.js?v=1"></script>
+  <script src="monthly.js?v=1"></script>
   <!-- 打刻（開始・終了報告の自動保存と、打刻との照合） -->
   <script src="punch.js?v=4"></script>
 
@@ -56,6 +57,25 @@
       to   { opacity: 1; transform: translate(-50%, 0); }
     }
     .toast-anim { animation: slideDown 0.2s ease; }
+    /* 画面の横スクロールや備考の省略を、印刷用の複製だけで解除する。 */
+    .record-paper {
+      position: relative; width: 210mm; height: 297mm; padding: 9mm 7mm 14mm;
+      box-sizing: border-box; background: white; color: #1e293b;
+    }
+    .record-paper > * + * { margin-top: 12px; }
+    .record-paper [data-summary].grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .record-paper .overflow-x-auto { margin-inline: 0; overflow: visible; }
+    .record-paper table { width: 100%; min-width: 0 !important; table-layout: fixed; }
+    .record-paper th:nth-child(1) { width: 88px; }
+    .record-paper th:nth-child(2), .record-paper th:nth-child(7) { width: 76px; }
+    .record-paper th:nth-child(n+3):nth-child(-n+6) { width: 64px; }
+    .record-paper td, .record-paper th { font-size: 12px; line-height: 16px; padding: 5px 7px; }
+    .record-paper td { max-width: none; white-space: nowrap; overflow: visible; text-overflow: clip; }
+    .record-paper td.truncate, .record-paper td[colspan="8"] { white-space: normal; word-break: break-all; }
+    .record-page-number {
+      position: absolute; bottom: 5mm; left: 7mm; right: 7mm; text-align: center;
+      border-top: 1px solid #e2e8f0; padding-top: 4px; color: #64748b; font-size: 11px;
+    }
   </style>
 </head>
 <body class="bg-slate-100 min-h-screen">
@@ -65,6 +85,8 @@
     const { useState, useEffect, useRef, useCallback, useMemo } = React;
     const Work = window.KintaiWork;
     const Photos = window.KintaiPhotos;
+    const Monthly = window.KintaiMonthly;
+    const { minsToHHMM, getReportPeriod, formatPeriodLabel, monthTitle, icons: DELIVERABLE_ICONS } = Monthly;
 
     /* ============================================================
        Constants
@@ -102,11 +124,6 @@
       return Math.max(0, e - s - b);
     }
 
-    function minsToHHMM(mins) {
-      if (!mins || mins < 0) mins = 0;
-      return `${pad(Math.floor(mins / 60))}:${pad(mins % 60)}`;
-    }
-
     function minsToHoursStr(mins) {
       return (mins / 60).toFixed(1);
     }
@@ -135,23 +152,6 @@
       return { dn, isHol, isSat };
     }
 
-    // 締め日ルール: 前月26日〜当月25日を1ヶ月とする (GAS getPeriod と同等)
-    function getReportPeriod(ym) {
-      const [y, m] = ym.split('-').map(Number);
-      let startYear = y, startMonth = m - 1;
-      if (startMonth < 1) { startMonth = 12; startYear -= 1; }
-      return {
-        startDate: `${startYear}-${pad(startMonth)}-26`,
-        endDate:   `${y}-${pad(m)}-25`,
-        month: m, startMonth,
-      };
-    }
-
-    function formatPeriodLabel(ym) {
-      const p = getReportPeriod(ym);
-      return `${p.startMonth}/26〜${p.month}/25`;
-    }
-
     /** 'YYYY-MM' を n か月ずらす */
     function shiftMonth(ym, n) {
       const [y, m] = ym.split('-').map(Number);
@@ -163,11 +163,6 @@
     function toReportMonth(date) {
       const [y, m, d] = date.split('-').map(Number);
       return d >= 26 ? shiftMonth(`${y}-${pad(m)}`, 1) : `${y}-${pad(m)}`;
-    }
-
-    function monthTitle(ym) {
-      const [y, m] = ym.split('-');
-      return `${y}年${parseInt(m)}月度`;
     }
 
     /** 同じミリ秒に取り込んだ行と、自動作成した行のIDを重複させない */
@@ -246,7 +241,6 @@
     const LOCATION_ICONS    = { 'リモート': '🏠', '出社': '🏢', '混在': '🔀' };
     const DELIVERABLES_KEY  = 'kintai_v1_deliverables';
     const DELIVERABLE_TYPES = ['動画', 'アプリ', '画像', 'その他'];
-    const DELIVERABLE_ICONS = { '動画': '🎬', 'アプリ': '📱', '画像': '🖼️', 'その他': '📎' };
     const SENT_IMAGES_KEY   = 'kintai_v1_sent_images';
     const ACCESS_KEY_KEY    = 'kintai_v1_access_key';
     const OFFICE_KEY        = 'kintai_v1_office';        // 会社の場所（この端末にだけ保存。GASへは送らない）
@@ -1091,7 +1085,7 @@
       );
     }
 
-    function PhotoDialog({ title, onClose, children, sending }) {
+    function PreviewDialog({ title, onClose, children, sending, wide }) {
       const ref = useRef(null);
       useEffect(() => {
         const dialog = ref.current;
@@ -1102,13 +1096,269 @@
       }, []);
       return (
         <dialog ref={ref} aria-label={title} onCancel={e => { e.preventDefault(); if (!sending) onClose(); }}
-          className="fixed inset-0 m-auto rounded-2xl p-0 max-h-[90dvh] w-[94vw] max-w-lg shadow-xl text-slate-800 backdrop:bg-slate-950/70">
+          className={'fixed inset-0 m-auto rounded-2xl p-0 max-h-[90dvh] w-[94vw] shadow-xl text-slate-800 backdrop:bg-slate-950/70 ' + (wide ? 'max-w-2xl' : 'max-w-lg')}>
           <div className="sticky top-0 z-10 bg-white px-4 py-2 flex justify-between items-center border-b border-slate-100">
             <h3 className="text-base font-bold">{title}</h3>
             <button className="text-blue-700 text-sm p-2 disabled:opacity-40" onClick={onClose} disabled={sending}>閉じる</button>
           </div>
           {children}
         </dialog>
+      );
+    }
+
+    function ReportSheet({ report, paper }) {
+      const { month: reportMonth, days: monthlyEntries, totalActualMins, totalDeemedMins, workDays, leaveDays } = report;
+      const byLocation = Work.totals(monthlyEntries);
+      return (
+        <div ref={paper} className="bg-white rounded-2xl shadow-sm p-4 space-y-4">
+          <h2 className="text-center text-base font-bold text-slate-800 pb-1 border-b border-slate-100">
+            {`${monthTitle(reportMonth)}（${formatPeriodLabel(reportMonth)}）勤務記録`}
+          </h2>
+
+          {/* サマリー */}
+          <div data-summary="" className="grid grid-cols-2 gap-2">
+            <SummaryCard label="出勤日数"    value={`${workDays}日`}                 color="slate"  />
+            <SummaryCard label="有休・欠勤"   value={`${leaveDays}日`}                color="amber"  />
+            <SummaryCard label="総実働時間"   value={minsToHHMM(totalActualMins)}     sub={`(${minsToHoursStr(totalActualMins)}h)`} color="blue"   />
+            <SummaryCard label="総みなし時間" value={minsToHHMM(totalDeemedMins)}    sub={`(${minsToHoursStr(totalDeemedMins)}h)`} color="purple" />
+          </div>
+          <div data-summary="" className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs font-semibold text-slate-600 tabular-nums">
+            <span>出社実働 {minsToHHMM(byLocation.officeMins)}</span>
+            <span>リモート実働 {minsToHHMM(byLocation.remoteMins)}</span>
+            {byLocation.unassignedMins > 0 && <span>混在・内訳なし {minsToHHMM(byLocation.unassignedMins)}</span>}
+          </div>
+
+          {/* テーブル */}
+          {monthlyEntries.length === 0 ? (
+            <div className="text-center py-8 text-slate-400 text-sm">
+              <i className="fa-regular fa-folder-open text-3xl mb-2 block"></i>
+              この月のデータがありません
+            </div>
+          ) : (
+            <div className="overflow-x-auto -mx-1">
+              <table className="w-full text-xs border-collapse" style={{ minWidth: '480px' }}>
+                <thead>
+                  <tr className="bg-slate-100 text-slate-600">
+                    {['日付', '区分', '始業', '終業', '実働', 'みなし', '場所', '備考'].map(h => (
+                      <th key={h} className="border border-slate-200 px-2 py-1.5 text-center font-semibold whitespace-nowrap">
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                {monthlyEntries.map((entry, i) => {
+                  const { dn, isHol, isSat } = makeDayLabel(entry.date);
+                  const dateClass = isHol ? 'text-red-500 font-semibold' : isSat ? 'text-blue-500 font-semibold' : 'text-slate-700';
+                  return (
+                    <tbody key={entry.id}>
+                      <tr className={i % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
+                        <td className={`border border-slate-200 px-2 py-1.5 text-center whitespace-nowrap tabular-nums ${dateClass}`}>
+                          {entry.date.slice(5).replace('-', '/')}({dn})
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-center whitespace-nowrap">
+                          {entry.category}
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
+                          {entry.startTime || '—'}
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
+                          {entry.endTime || '—'}
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums font-semibold">
+                          {minsToHHMM(entry.actualMins || 0)}
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums font-semibold">
+                          {minsToHHMM(entry.deemedMins || 0)}
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-center text-slate-500 whitespace-nowrap">
+                          {isTimeOff(entry.category) ? '—' : getLocation(entry)}
+                        </td>
+                        <td className="border border-slate-200 px-2 py-1.5 text-slate-600 max-w-[100px] truncate">
+                          {entry.notes || ''}
+                        </td>
+                      </tr>
+                      {entry.periods?.length > 0 && (
+                        <tr>
+                          <td colSpan="8" className="border border-slate-200 px-2 py-1 text-slate-600 text-xs tabular-nums">
+                            {Work.describe(entry.periods)}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  );
+                })}
+                <tfoot>
+                  <tr className="bg-slate-100 font-bold text-slate-700">
+                    <td colSpan="4" className="border border-slate-200 px-2 py-1.5 text-right">
+                      合計
+                    </td>
+                    <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
+                      {minsToHHMM(totalActualMins)}
+                    </td>
+                    <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
+                      {minsToHHMM(totalDeemedMins)}
+                    </td>
+                    <td colSpan="2" className="border border-slate-200 px-2 py-1.5"></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function MonthlyReview({ report, current, configured, gasPost, syncing, onClose, onSent }) {
+      const paper = useRef(null);
+      const locked = useRef(false);
+      const [destination, setDestination] = useState(null);
+      const [pdf, setPdf] = useState(null);
+      const [pdfError, setPdfError] = useState('');
+      const [includePdf, setIncludePdf] = useState(true);
+      const [zoom, setZoom] = useState(1);
+      const [sending, setSending] = useState(false);
+      const [error, setError] = useState('');
+      const [loaded, setLoaded] = useState(new Set());
+      const [otherEdit, setOtherEdit] = useState(false);
+      const stale = otherEdit || !Monthly.unchanged(report, current);
+      const blocked = useRef(false);
+      blocked.current = stale || syncing;
+
+      // 表示時には月度だけを送って宛先を確認する。本文もPDFも「送信」までこの端末だけ。
+      useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        let url;
+        if (!configured) {
+          setError('送信するには「設定」でGASの接続を設定してください。');
+        } else {
+          gasPost({ action: 'monthlyStatus', month: report.month }).then(reply => {
+            if (typeof reply.trial !== 'boolean' || !reply.reviewId) throw new Error();
+            if (!signal.aborted) setDestination(reply);
+          }).catch(err => {
+            if (!signal.aborted) setError(err.rejected ? err.message : '送信先を確認できません。通信とGASの設定をご確認ください。');
+          });
+        }
+        Monthly.makePdf(paper.current, report.fileName, signal).then(result => {
+          if (!result || signal.aborted) return;
+          url = URL.createObjectURL(result.file);
+          setPdf({ ...result, url });
+          if (result.file.size > Monthly.maxBytes) setPdfError('PDFが5MBを超えています。');
+        }).catch(err => {
+          if (!signal.aborted) setPdfError(err.message || 'PDFを作成できませんでした。');
+        });
+        const changed = e => {
+          if (e.key === STORAGE_KEY || e.key === DELIVERABLES_KEY || e.key === null) setOtherEdit(true);
+        };
+        window.addEventListener('storage', changed);
+        return () => {
+          controller.abort();
+          if (url) URL.revokeObjectURL(url);
+          window.removeEventListener('storage', changed);
+        };
+      }, []);
+
+      const issue = error || (otherEdit ? '別の画面で記録が変わりました。アプリを開き直して最新の内容を確認してください。' :
+        stale ? '確認中に記録が変わりました。いったん閉じて最新の内容を確認してください。' :
+        Array.from(report.message).length > 65535 ? '本文が長すぎます。65,535文字以内にしてください。' : '');
+      const ready = destination && !issue && !sending && !syncing &&
+        (!includePdf || (pdf && !pdfError && loaded.size === pdf.images.length));
+      const send = async () => {
+        if (!ready || locked.current) return;
+        locked.current = true;
+        setSending(true);
+        let posting = false;
+        try {
+          const data = await Monthly.payload(report, destination.reviewId, includePdf, pdf?.file);
+          if (blocked.current) {
+            locked.current = false;
+            return;
+          }
+          posting = true;
+          const reply = await gasPost(data);
+          if (reply.posted !== true || (includePdf && reply.uploaded !== true)) throw new Error();
+          onSent(includePdf);
+        } catch (err) {
+          setError(!posting ? '添付ファイルを読み込めません。送信していません。' :
+            err.rejected ? err.message : '送信結果がわかりません。再送の前にChatworkで月次報告の有無を確認してください。');
+        } finally {
+          setSending(false);
+        }
+      };
+      const zoomButton = 'rounded-lg bg-white border border-slate-200 text-slate-700 font-semibold px-3 h-10 disabled:opacity-40';
+
+      return (
+        <PreviewDialog title="月次報告を確認・送信" sending={sending} onClose={onClose} wide>
+          <div hidden aria-hidden="true" data-html2canvas-ignore=""><ReportSheet report={report} paper={paper} /></div>
+          <div className="p-4 space-y-4">
+            <div>
+              <div className="text-lg font-bold">{monthTitle(report.month)} <span className="text-sm font-medium text-slate-500">{formatPeriodLabel(report.month)}</span></div>
+              <div className="mt-2 grid grid-cols-2 sm:flex sm:flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums">
+                <span>出勤 {report.workDays}日</span><span>成果物 {report.itemCount}件</span>
+                <span>実働 {minsToHHMM(report.totalActualMins)}</span><span>みなし {minsToHHMM(report.totalDeemedMins)}</span>
+              </div>
+              <p className="mt-2 text-sm text-teal-800 font-semibold" role="status">
+                <i className="fa-regular fa-comment-dots mr-1.5"></i>
+                {destination ? (destination.trial ? '送信先　テスト用チャット（1人）' : '送信先　月次報告用チャット') :
+                  error ? '送信先を確認できません' : '送信先を確認中…'}
+              </p>
+              {!report.days.length && <p className="text-sm text-amber-800 mt-2">この月度の勤務記録はありません。対象月をお確かめください。</p>}
+            </div>
+            <div className="rounded-xl border border-slate-200 overflow-hidden">
+              <label className="flex items-center gap-3 p-3 font-semibold text-sm cursor-pointer bg-slate-50">
+                <input type="checkbox" className="h-5 w-5 accent-teal-700" checked={includePdf}
+                  disabled={sending || (!!error && !!destination)} onChange={e => {
+                    setIncludePdf(e.target.checked);
+                    setLoaded(new Set());
+                  }} />
+                勤務記録PDFを添付する
+              </label>
+              {includePdf && pdfError && <p role="alert" className="p-3 text-sm text-red-700">{pdfError} 添付を外すと本文のみ送れます。</p>}
+              {includePdf && !pdf && !pdfError && <div role="status" className="py-8 text-center text-sm text-slate-500">
+                <i className="fa-solid fa-spinner fa-spin mr-1.5"></i>勤務記録PDFを作成中…
+              </div>}
+              {includePdf && pdf && <>
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 border-t border-slate-200">
+                  <a href={pdf.url} target="_blank" rel="noopener" className="text-sm font-semibold text-blue-700 underline underline-offset-2">
+                    <i className="fa-regular fa-file-pdf mr-1"></i>{pdf.file.name} を開く
+                  </a>
+                  <span className="text-xs text-slate-500">全{pdf.images.length}ページ・{Math.ceil(pdf.file.size / 1000)} KB</span>
+                  <div className="flex items-center gap-2 text-sm">
+                    <button className={zoomButton} aria-label="PDFを縮小" disabled={zoom === 1} onClick={() => setZoom(zoom - 0.5)}>−</button>
+                    <span className="tabular-nums">{zoom * 100}%</span>
+                    <button className={zoomButton} aria-label="PDFを拡大" disabled={zoom === 3} onClick={() => setZoom(zoom + 0.5)}>＋</button>
+                  </div>
+                </div>
+                <div className="bg-slate-200 overflow-x-auto p-2" tabIndex="0" aria-label="勤務記録PDFの全ページ">
+                  <div className="space-y-3" style={{ width: (100 * zoom) + '%' }}>
+                    {pdf.images.map((src, i) => <img key={i} src={src} alt={'勤務記録 ' + (i + 1) + 'ページ目'}
+                      className="block w-full h-auto shadow-sm" style={{ aspectRatio: '210 / 297' }}
+                      onLoad={() => setLoaded(pages => new Set(pages).add(i))}
+                      onError={() => setPdfError('PDFを表示できませんでした。')} />)}
+                  </div>
+                </div>
+              </>}
+            </div>
+            <div>
+              <h4 className="text-sm font-bold mb-2">Chatworkに送る本文</h4>
+              <div className="text-sm leading-relaxed whitespace-pre-wrap bg-slate-50 rounded-xl p-3 border border-slate-200" style={{ overflowWrap: 'anywhere' }}>{report.message}</div>
+              <p className="mt-2 text-xs text-slate-500">登録した写真は別に送信します。</p>
+            </div>
+          </div>
+          <div className="px-4 pb-4 space-y-3">
+            {issue && <p role="alert" className="p-3 text-sm text-red-800 bg-red-50 rounded-xl">{issue}</p>}
+            {!issue && <p className="text-sm font-semibold text-center text-teal-800">
+              {syncing ? '勤務記録を同期中…' : !destination ? '送信先を確認中…' :
+                (destination.trial ? 'テスト用チャットに' : '月次報告用チャットに') + (includePdf ? 'PDFと本文を送信' : '本文のみ送信')}
+            </p>}
+            <button onClick={send} disabled={!ready}
+              className="w-full rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold py-3 disabled:opacity-40">
+              <i className={'mr-2 fa-solid ' + (sending ? 'fa-spinner fa-spin' : 'fa-paper-plane')}></i>
+              {sending ? '送信中…' : '確認した内容で送信する'}
+            </button>
+            <button disabled={sending} onClick={onClose} className="w-full rounded-xl border border-slate-300 text-slate-700 font-semibold py-3 disabled:opacity-40">戻って修正する</button>
+          </div>
+        </PreviewDialog>
       );
     }
 
@@ -1143,7 +1393,7 @@
       const registered = !!p.version;
       const problem = p.status === 'sending' || p.status === 'history';
       return (
-        <PhotoDialog title={p.day ? p.day.replaceAll('-', '/') + ' の写真' : '写真の確認'} onClose={close}>
+        <PreviewDialog title={p.day ? p.day.replaceAll('-', '/') + ' の写真' : '写真の確認'} onClose={close}>
           <div className="p-3 space-y-3 text-sm">
             <div className="bg-slate-950 rounded-xl flex items-center justify-center min-h-[30vh]">
               {url ? <img src={url} alt="選択中の写真" className="max-h-[54dvh] w-full object-contain rounded-xl" /> :
@@ -1211,7 +1461,7 @@
               </div>
             )}
           </div>
-        </PhotoDialog>
+        </PreviewDialog>
       );
     }
 
@@ -1307,7 +1557,7 @@
         setSending(false);
       };
       return (
-        <PhotoDialog title="Chatworkへの送信確認" onClose={close} sending={sending}>
+        <PreviewDialog title="Chatworkへの送信確認" onClose={close} sending={sending}>
           <div className="text-sm p-4 space-y-3">
             <p>{monthTitle(month)}の写真から、送るものを選んでください。</p>
             <div className="flex items-center justify-between">
@@ -1369,7 +1619,7 @@
               </>
             )}
           </div>
-        </PhotoDialog>
+        </PreviewDialog>
       );
     }
 
@@ -1464,6 +1714,8 @@
       });
       const [deliverableForm,  setDeliverableForm]  = useState({ type: '動画', title: '', url: '', description: '' });
       const [deliverableMonth, setDeliverableMonth] = useState(getCurrentReportMonth());
+      const [monthlyReview, setMonthlyReview] = useState(null);
+      const [exporting, setExporting] = useState(false);
       const [sentImageKeys,    setSentImageKeys]    = useState(() => {
         try { return JSON.parse(localStorage.getItem(SENT_IMAGES_KEY) || '[]'); } catch { return []; }
       });
@@ -1783,8 +2035,9 @@
         const res = await fetch(gasUrl.trim(), {
           method:   'POST',
           redirect: 'follow',
-          // 写真の応答が来ない場合も「要確認」にして、再投稿せずに画面を戻す。
-          signal: payload.action === 'uploadFile' ? window.AbortSignal?.timeout?.(120000) :
+          // 写真・月次報告の応答が来ない場合も再投稿せずに画面を戻す。
+          signal: ['uploadFile', 'sendMonthly'].includes(payload.action) ? window.AbortSignal?.timeout?.(120000) :
+            payload.action === 'monthlyStatus' ? window.AbortSignal?.timeout?.(15000) :
             payload.action === 'photoStatus' ? window.AbortSignal?.timeout?.(8000) : undefined,
           headers:  { 'Content-Type': 'text/plain' },
           body:     JSON.stringify({ ...payload, key: accessKey.trim() }),
@@ -2127,111 +2380,27 @@
 
       const removeDeliverable = (id) => setDeliverables(prev => prev.filter(d => d.id !== id));
 
-      const sendMonthlySummary = async () => {
-        if (!gasReady()) return;
-        const period  = getReportPeriod(deliverableMonth);
-        const monthly = entries.filter(e => e.date >= period.startDate && e.date <= period.endDate);
-        const wDays   = monthly.filter(e => e.category === '出勤' || e.category === '休日出勤').length;
-        const tActual = monthly.reduce((s, e) => s + (e.actualMins || 0), 0);
-        const tDeemed = monthly.reduce((s, e) => s + (e.deemedMins || 0), 0);
-        const taskCount = {};
-        monthly.forEach(e => {
-          (e.notes || '').split(',').map(t => t.trim()).filter(Boolean).forEach(t => {
-            taskCount[t] = (taskCount[t] || 0) + 1;
-          });
-        });
-        const taskLines = Object.entries(taskCount)
-          .sort((a, b) => b[1] - a[1])
-          .map(([t, c]) => `  ・${t}（${c}日）`).join('\n') || '  記録なし';
-        const monthDelivs = deliverables.filter(d => d.month === deliverableMonth);
-        const delivLines  = monthDelivs.length > 0
-          ? monthDelivs.map(d =>
-              `  ${DELIVERABLE_ICONS[d.type] || '📎'} [${d.type}] ${d.title}` +
-              (d.url ? `\n    ${d.url}` : '') +
-              (d.description ? `\n    ${d.description}` : '')
-            ).join('\n')
-          : '  なし';
-        const periodLabel = formatPeriodLabel(deliverableMonth);
-        const [y, m] = deliverableMonth.split('-');
-        const message =
-          `【${y}年${parseInt(m)}月度（${periodLabel}） 月次報告】\n` +
-          `出勤: ${wDays}日 / 実働: ${minsToHHMM(tActual)}（みなし: ${minsToHHMM(tDeemed)}）\n\n` +
-          `[作業内容]\n${taskLines}\n\n` +
-          `[成果物]\n${delivLines}`;
-        try {
-          await gasPost({ action: 'notify', message });
-          showToast('月次報告を送信しました');
-        } catch (err) {
-          showToast(`送信に失敗: ${err.message}`, 'error');
-        }
-      };
-
       const photos = usePhotos({ configured: gasConfigured(), gasPost, sentKeys: sentImageKeys, setSentKeys: setSentImageKeys,
         setMonth: setDeliverableMonth, toast: showToast });
 
       /* ---------- PDF export ---------- */
-      // 印刷用の複製だけを整える。canvasの高さが決まる前に改ページの余白を確保する。
-      const layoutReport = (root, ratio, scale) => {
-        // テーブルの横スクロールを解除して全列を表示
-        root.querySelectorAll('.overflow-x-auto').forEach(el => {
-          el.style.overflow = 'visible';
-          el.style.marginLeft = '0';
-          el.style.marginRight = '0';
-        });
-        const table = root.querySelector('table');
-        if (!table) return;
-        table.style.minWidth = '0';
-        table.style.width = '100%';
-        // 備考列の truncate を PDF のみ解除（画面表示は変わらない）
-        table.querySelectorAll('td').forEach(el => {
-          el.style.maxWidth = 'none';
-          el.style.overflow = 'visible';
-          el.style.textOverflow = 'clip';
-          el.style.whiteSpace = el.colSpan === 1 && el.classList.contains('tabular-nums') ? 'nowrap' : 'normal';
-          el.style.overflowWrap = 'anywhere';
-        });
-        // html2pdf はキャンバスを用紙の縦横比で切る。1日分とその内訳を同じページに置く。
-        const box = root.getBoundingClientRect();
-        const height = Math.floor(Math.ceil(box.width) * scale * ratio) / scale;
-        let bottom = box.top + height;
-        const days = Array.from(table.tBodies);
-        days.forEach((day, i) => {
-          const end = i === days.length - 1 ? table.tFoot : day;
-          if (end.getBoundingClientRect().bottom < bottom - (i === days.length - 1 ? 20 : 8)) return;
-          const padRow = day.insertRow(0);
-          const cell = padRow.insertCell();
-          cell.colSpan = 8;
-          cell.style.height = Math.max(0, bottom - day.getBoundingClientRect().top + 10) + 'px';
-          const title = day.insertRow(1).insertCell();
-          title.colSpan = 8;
-          title.style.cssText = 'padding:6px 0;font-weight:bold;text-align:center';
-          title.textContent = root.querySelector('h2').textContent + '（続き）';
-          title.parentNode.after(table.tHead.rows[0].cloneNode(true));
-          bottom += height;
-        });
-      };
-
       const exportPDF = async () => {
-        if (!pdfRef.current) return;
-        const scale = 2;
-        let overlay;
+        if (!pdfRef.current || exporting) return;
+        setExporting(true);
         try {
-          const job = html2pdf().set({
-            margin: [10, 5, 10, 5],
-            filename: '勤務記録_' + reportMonth + '.pdf',
-            image: { type: 'jpeg', quality: 0.98 },
-            html2canvas: { scale, useCORS: true },
-            jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
-          }).from(pdfRef.current).toContainer();
-          overlay = await job.get('overlay');
-          const page = await job.get('pageSize');
-          layoutReport(await job.get('container'), page.inner.ratio, scale);
-          await job.save();
+          const { file } = await Monthly.makePdf(pdfRef.current, '勤務記録_' + reportMonth + '.pdf');
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(file);
+          link.download = file.name;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(link.href), 60000);
           showToast('PDFを出力しました');
-        } catch {
-          showToast('PDFを出力できませんでした', 'error');
+        } catch (err) {
+          showToast(err.message || 'PDFを出力できませんでした', 'error');
         } finally {
-          overlay?.remove();
+          setExporting(false);
         }
       };
 
@@ -2313,16 +2482,6 @@
         (!editingId && !form.periods.some(p => p.location === 'リモート')));
       const curActualMins = isTimeOff(form.category) ? 0 : split
         ? split.actualMins || 0 : calcActualMins(form.startTime, form.endTime, form.breakTime);
-      const reportPeriod    = getReportPeriod(reportMonth);
-      const monthlyEntries  = entries
-        .filter(e => e.date >= reportPeriod.startDate && e.date <= reportPeriod.endDate)
-        .sort((a, b) => a.date.localeCompare(b.date));
-      const totalActualMins = monthlyEntries.reduce((s, e) => s + (e.actualMins || 0), 0);
-      const byLocation = Work.totals(monthlyEntries);
-      const totalDeemedMins = monthlyEntries.reduce((s, e) => s + (e.deemedMins || 0), 0);
-      const workDays        = monthlyEntries.filter(e => e.category === '出勤' || e.category === '休日出勤').length;
-      const leaveDays       = monthlyEntries.filter(e => e.category === '年休' || e.category === '欠勤').length;
-
       const TABS = [
         { id: 'input',       label: '入力',   icon: 'fa-solid fa-pen-to-square' },
         { id: 'list',        label: '一覧',   icon: 'fa-solid fa-list-ul'       },
@@ -2336,7 +2495,13 @@
         <div className="max-w-lg mx-auto">
           <Toast toast={toast} />
           {photos.viewer && <PhotoViewer photos={photos} />}
-
+          {monthlyReview && <MonthlyReview report={monthlyReview}
+            current={Monthly.report(deliverableMonth, entries, deliverables)}
+            configured={gasConfigured()} gasPost={gasPost} syncing={syncing}
+            onClose={() => setMonthlyReview(null)} onSent={attached => {
+              setMonthlyReview(null);
+              showToast(attached ? '月次報告と勤務記録PDFを送信しました' : '月次報告を送信しました（本文のみ）');
+            }} />}
 
           {/* 削除確認モーダル */}
           {deleteModal && (
@@ -2728,9 +2893,9 @@
                       months={entries.map(e => toReportMonth(e.date))} />
                   </div>
                   <div className="grid grid-cols-2 gap-2">
-                    <button onClick={exportPDF}
+                    <button onClick={exportPDF} disabled={exporting}
                       className="flex items-center justify-center gap-1.5 bg-red-500 hover:bg-red-600 active:bg-red-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-red-100">
-                      <i className="fa-solid fa-file-pdf"></i>PDF 出力
+                      <i className="fa-solid fa-file-pdf"></i>{exporting ? '作成中…' : 'PDF 出力'}
                     </button>
                     <button onClick={exportCSV}
                       className="flex items-center justify-center gap-1.5 bg-emerald-500 hover:bg-emerald-600 active:bg-emerald-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-emerald-100">
@@ -2739,102 +2904,7 @@
                   </div>
                 </div>
 
-                {/* PDF 出力ターゲット */}
-                <div ref={pdfRef} className="bg-white rounded-2xl shadow-sm p-4 space-y-4">
-                  <h2 className="text-center text-base font-bold text-slate-800 pb-1 border-b border-slate-100">
-                    {`${monthTitle(reportMonth)}（${formatPeriodLabel(reportMonth)}）勤務記録`}
-                  </h2>
-
-                  {/* サマリー */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <SummaryCard label="出勤日数"    value={`${workDays}日`}                 color="slate"  />
-                    <SummaryCard label="有休・欠勤"   value={`${leaveDays}日`}                color="amber"  />
-                    <SummaryCard label="総実働時間"   value={minsToHHMM(totalActualMins)}     sub={`(${minsToHoursStr(totalActualMins)}h)`} color="blue"   />
-                    <SummaryCard label="総みなし時間" value={minsToHHMM(totalDeemedMins)}    sub={`(${minsToHoursStr(totalDeemedMins)}h)`} color="purple" />
-                  </div>
-                  <div className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs font-semibold text-slate-600 tabular-nums">
-                    <span>出社実働 {minsToHHMM(byLocation.officeMins)}</span>
-                    <span>リモート実働 {minsToHHMM(byLocation.remoteMins)}</span>
-                    {byLocation.unassignedMins > 0 && <span>混在・内訳なし {minsToHHMM(byLocation.unassignedMins)}</span>}
-                  </div>
-
-                  {/* テーブル */}
-                  {monthlyEntries.length === 0 ? (
-                    <div className="text-center py-8 text-slate-400 text-sm">
-                      <i className="fa-regular fa-folder-open text-3xl mb-2 block"></i>
-                      この月のデータがありません
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto -mx-1">
-                      <table className="w-full text-xs border-collapse" style={{ minWidth: '480px' }}>
-                        <thead>
-                          <tr className="bg-slate-100 text-slate-600">
-                            {['日付', '区分', '始業', '終業', '実働', 'みなし', '場所', '備考'].map(h => (
-                              <th key={h} className="border border-slate-200 px-2 py-1.5 text-center font-semibold whitespace-nowrap">
-                                {h}
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        {monthlyEntries.map((entry, i) => {
-                          const { dn, isHol, isSat } = makeDayLabel(entry.date);
-                          const dateClass = isHol ? 'text-red-500 font-semibold' : isSat ? 'text-blue-500 font-semibold' : 'text-slate-700';
-                          return (
-                            <tbody key={entry.id}>
-                              <tr className={i % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
-                                <td className={`border border-slate-200 px-2 py-1.5 text-center whitespace-nowrap tabular-nums ${dateClass}`}>
-                                  {entry.date.slice(5).replace('-', '/')}({dn})
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-center whitespace-nowrap">
-                                  {entry.category}
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
-                                  {entry.startTime || '—'}
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
-                                  {entry.endTime || '—'}
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums font-semibold">
-                                  {minsToHHMM(entry.actualMins || 0)}
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums font-semibold">
-                                  {minsToHHMM(entry.deemedMins || 0)}
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-center text-slate-500 whitespace-nowrap">
-                                  {getLocation(entry)}
-                                </td>
-                                <td className="border border-slate-200 px-2 py-1.5 text-slate-600 max-w-[100px] truncate">
-                                  {entry.notes || ''}
-                                </td>
-                              </tr>
-                              {entry.periods?.length > 0 && (
-                                <tr>
-                                  <td colSpan="8" className="border border-slate-200 px-2 py-1 text-slate-600 text-xs tabular-nums">
-                                    {Work.describe(entry.periods)}
-                                  </td>
-                                </tr>
-                              )}
-                            </tbody>
-                          );
-                        })}
-                        <tfoot>
-                          <tr className="bg-slate-100 font-bold text-slate-700">
-                            <td colSpan="4" className="border border-slate-200 px-2 py-1.5 text-right">
-                              合計
-                            </td>
-                            <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
-                              {minsToHHMM(totalActualMins)}
-                            </td>
-                            <td className="border border-slate-200 px-2 py-1.5 text-center tabular-nums">
-                              {minsToHHMM(totalDeemedMins)}
-                            </td>
-                            <td colSpan="2" className="border border-slate-200 px-2 py-1.5"></td>
-                          </tr>
-                        </tfoot>
-                      </table>
-                    </div>
-                  )}
-                </div>
+                <ReportSheet report={Monthly.report(reportMonth, entries)} paper={pdfRef} />
               </div>
             )}
 
@@ -2852,21 +2922,18 @@
                   </h2>
                   <MonthSelect value={deliverableMonth} onChange={setDeliverableMonth}
                     months={[...entries.map(e => toReportMonth(e.date)), ...deliverables.map(d => d.month).filter(Boolean), ...photos.items.map(p => p.month)]} />
+                  <button onClick={() => setMonthlyReview(Monthly.report(deliverableMonth, entries, deliverables))}
+                    className="w-full bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-teal-100 flex items-center justify-center gap-2">
+                    <i className="fa-solid fa-file-circle-check"></i>月次報告を確認・送信
+                  </button>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    <i className="fa-solid fa-circle-info mr-1"></i>
+                    勤務記録PDFと成果物一覧を確認してから、Chatworkに送ります。写真は別に送信します。
+                  </p>
                 </div>
 
                 {Photos ? <PhotoQueue key={deliverableMonth} photos={photos} month={deliverableMonth} onMonth={setDeliverableMonth} /> :
                   <p className="p-3 bg-amber-50 text-amber-900 rounded-xl text-sm">写真機能を読み込めませんでした。日報を保存してからアプリを開き直してください。</p>}
-
-                <div className="bg-white rounded-2xl shadow-sm p-4 space-y-3">
-                  <button onClick={sendMonthlySummary}
-                    className="w-full bg-teal-500 hover:bg-teal-600 active:bg-teal-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-teal-100 flex items-center justify-center gap-2">
-                    <i className="fa-solid fa-paper-plane"></i>月次報告をChatworkへ送信
-                  </button>
-                  <p className="text-xs text-slate-400">
-                    <i className="fa-solid fa-circle-info mr-1"></i>
-                    出勤日数・実働時間・作業内容と登録した成果物の一覧を送ります。写真は別に送信します。
-                  </p>
-                </div>
 
                 {/* 成果物登録フォーム */}
                 <div className="bg-white rounded-2xl shadow-sm p-4 space-y-3">

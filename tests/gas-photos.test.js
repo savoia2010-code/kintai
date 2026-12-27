@@ -5,6 +5,8 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
 const photos = require('../photos.js');
+const Monthly = require('../monthly.js');
+const { randomUUID } = require('node:crypto');
 const code = readFileSync(join(__dirname, '..', 'gas', 'コード.js'), 'utf8');
 const photo = { action: 'uploadFile', key: 'mock', fileName: 'sample.jpg', mimeType: 'image/jpeg',
   base64Data: 'AQID', message: '架空の画像' };
@@ -13,18 +15,27 @@ const trial = { CHATWORK_PHOTO_TOKEN: 'mockPhoto', CHATWORK_PHOTO_TEST_ROOM_ID: 
 const monthly = { ...trial, CHATWORK_MONTHLY_TEST_ROOM_ID: '789' };
 const report = { action: 'notify', message: '【架空の月次報告】\n[成果物]\n動画と説明\nhttps://example.invalid/a?x=1&y=2' };
 
-function app({ missing, result = 200, oversized = false, props = {}, members = () => [{}],
+function app({ missing, result = 200, oversized = false, props = {}, members = () => [{}], locked = false,
+  fileCode = result, fileBody = '{"file_id":234}',
   messageCode = result, messageBody = '{"message_id":"123"}' } = {}) {
   const calls = [], logs = [];
+  const cache = new Map();
   const settings = { ACCESS_KEY: 'mock', CHATWORK_TOKEN: 'mock', CHATWORK_ROOM_ID: '123', ...props };
   const sandbox = vm.createContext({
     console: { log: e => logs.push(e), error: e => logs.push(e), warn: e => logs.push(e) },
     PropertiesService: { getScriptProperties: () => ({
       getProperty: name => name === missing ? '  ' : settings[name] ?? null,
     }) },
+    CacheService: { getScriptCache: () => ({
+      get: k => cache.get(k), put: (k, v) => cache.set(k, v), remove: k => cache.delete(k),
+    }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => !locked, releaseLock() {} }) },
     Utilities: {
-      base64Decode: s => oversized ? { length: 5000001 } : Buffer.from(s, 'base64'),
-      newBlob: (bytes, type, name) => ({ bytes: [...bytes], type, name }),
+      getUuid: randomUUID,
+      base64Decode: s => oversized ? { length: 5000001 } : [...Buffer.from(s, 'base64')],
+      newBlob: (bytes, type, name) => typeof bytes === 'string'
+        ? { getBytes: () => Array.from(new Int8Array(Buffer.from(bytes, 'utf8'))) }
+        : { bytes: [...bytes], type, name },
     },
     ContentService: {
       MimeType: { JSON: 'application/json' },
@@ -40,13 +51,15 @@ function app({ missing, result = 200, oversized = false, props = {}, members = (
         if (messageCode === 'timeout') throw new Error('private detail');
         return { getResponseCode: () => messageCode, getContentText: () => messageBody };
       }
-      return { getResponseCode: () => result, getContentText: () => 'private detail' };
+      if (fileCode === 'timeout') throw new Error('private detail');
+      return { getResponseCode: () => fileCode, getContentText: () => fileBody };
     } },
   });
   vm.runInContext(code, sandbox);
   return {
-    calls, logs, check: () => sandbox.checkPhotoTestRoom(), checkMonthly: () => sandbox.checkMonthlyTestRoom(),
+    calls, logs, cache, settings, check: () => sandbox.checkPhotoTestRoom(), checkMonthly: () => sandbox.checkMonthlyTestRoom(),
     punchMessage: message => sandbox.sendChatwork(message),
+    post: data => sandbox.doPost({ postData: { contents: JSON.stringify({ key: 'mock', ...data }) } }),
     send: patch => sandbox.doPost({ postData: { contents: JSON.stringify({ ...photo, ...patch }) } }),
   };
 }
@@ -289,6 +302,126 @@ test('Chatworkの拒否と通信障害を区別。自動再送せず、例外と
     assert.equal(response.uploaded, undefined);
     assert.equal(gas.calls.length, 1);
     assert.doesNotMatch(JSON.stringify(response), /private detail/);
+    assert.deepEqual(gas.logs, []);
+  }
+});
+
+const reviewRequest = { action: 'monthlyStatus', month: '2027-01' };
+const sample = Monthly.report(reviewRequest.month, [
+  { date: '2026-12-26', category: '出勤', actualMins: 300, deemedMins: 450, notes: 'サンプル作成' },
+], [{ month: '2027-01', type: '動画', title: '見本', url: 'https://example.invalid/movie' }]);
+const sampleBytes = Buffer.from('%PDF-1.3\n%\xff\x00\xd3\n%%EOF\n', 'latin1');
+const sampleFile = new File([sampleBytes], sample.fileName, { type: 'application/pdf' });
+const reviewed = (gas, pdf = true) => Monthly.payload(sample, gas.post(reviewRequest).reviewId, pdf, sampleFile);
+
+test('確認時は本文・添付を送らず、確定時に確認したPDFと成果物を月次用チャットへ1投稿', async () => {
+  const gas = app({ props: monthly });
+  const destination = gas.post(reviewRequest);
+  assert.deepEqual(Object.keys(destination).sort(), ['reviewId', 'status', 'trial']);
+  assert.equal(destination.trial, true);
+  assert.deepEqual(gas.calls.map(c => c.options.method), ['get']);
+  assert.equal(gas.calls[0].options.payload, undefined);
+  const data = await Monthly.payload(sample, destination.reviewId, true, sampleFile);
+  const response = gas.post({ ...data, roomId: '456', fileName: 'other.png', mimeType: 'image/png' });
+  assert.deepEqual(response, { status: 'ok', posted: true, uploaded: true });
+  assert.equal(gas.post(data).code, 'expired');
+  assert.equal(gas.cache.size, 0);
+  assert.deepEqual(gas.calls.map(c => c.url.split('/rooms/')[1]), ['789/members', '789/members', '789/files']);
+  const post = gas.calls.at(-1).options;
+  assert.equal(post.headers['X-ChatWorkToken'], 'mockPhoto');
+  assert.equal(post.method, 'post');
+  assert.equal(post.followRedirects, false);
+  assert.equal(post.muteHttpExceptions, true);
+  assert.match(post.contentType, /^multipart\/form-data; boundary=kintai-/);
+  const form = await new Response(Buffer.from(post.payload), { headers: { 'Content-Type': post.contentType } }).formData();
+  assert.deepEqual([...form.keys()], ['message', 'file']);
+  assert.equal(form.get('file').type, 'application/pdf');
+  assert.equal(form.get('file').name, '勤務記録_2027-01.pdf');
+  assert.deepEqual(Buffer.from(await form.get('file').arrayBuffer()), sampleBytes);
+  assert.equal(form.get('message'), sample.message);
+  assert.match(form.get('message'), /動画.*見本/);
+  assert.deepEqual(gas.logs, []);
+});
+
+test('明示的にPDFを外した場合は1通の本文のみ。通常用の宛先での確認でも投稿直前まで送信しない', async () => {
+  const gas = app({ props: { ...trial, CHATWORK_MONTHLY_ROOM_ID: '765' } });
+  const destination = gas.post(reviewRequest);
+  assert.equal(destination.trial, false);
+  assert.equal(gas.calls.length, 0);
+  const data = await Monthly.payload(sample, destination.reviewId, false, sampleFile);
+  assert.equal('base64Data' in data, false);
+  assert.deepEqual(gas.post(data), { status: 'ok', posted: true });
+  assert.deepEqual(gas.calls.map(c => c.url.split('/rooms/')[1]), ['765/messages']);
+  assert.equal(gas.calls[0].options.payload.body, sample.message);
+  assert.equal(gas.post(data).code, 'expired');
+});
+
+test('宛先・種別・月度の変更、確認切れ、並行処理中は添付も本文も送らない', async () => {
+  for (const scenario of ['room', 'mode', 'month', 'expired', 'busy', 'wrongId', 'noId']) {
+    const gas = app({ props: monthly, locked: scenario === 'busy' });
+    const data = await reviewed(gas);
+    if (scenario === 'room') gas.settings.CHATWORK_MONTHLY_TEST_ROOM_ID = '888';
+    if (scenario === 'mode') {
+      delete gas.settings.CHATWORK_MONTHLY_TEST_ROOM_ID;
+      gas.settings.CHATWORK_MONTHLY_ROOM_ID = '789';
+    }
+    if (scenario === 'month') data.month = '2027-02';
+    if (scenario === 'expired') gas.cache.clear();
+    if (scenario === 'wrongId') data.reviewId = randomUUID();
+    if (scenario === 'noId') delete data.reviewId;
+    assert.equal(gas.post(data).code, 'expired', scenario);
+    assert.deepEqual(gas.calls.map(c => c.options.method), ['get']);
+  }
+});
+
+test('確認後に1人でなくなったテスト用チャット、認証不備、未設定のときは停止', async () => {
+  let people = [{}];
+  const gas = app({ props: monthly, members: () => people });
+  const data = await reviewed(gas);
+  people = [{}, {}];
+  assert.equal(gas.post(data).code, 'rejected');
+  assert.equal(gas.post(reviewRequest).code, 'rejected');
+  assert.equal(gas.post({ ...reviewRequest, key: '' }).status, 'error');
+  assert.equal(gas.post({ ...data, key: '' }).status, 'error');
+  for (const month of [202701, '2027-00', '2027-13', '2027-01.pdf', '../2027-02', '']) {
+    assert.equal(gas.post({ ...reviewRequest, month }).code, 'invalidMonth');
+  }
+  delete gas.settings.CHATWORK_PHOTO_TOKEN;
+  assert.equal(gas.post(reviewRequest).code, 'notConfigured');
+  assert.equal(gas.post(data).code, 'notConfigured');
+  assert.deepEqual(gas.calls.map(c => c.options.method), ['get', 'get', 'get']);
+});
+
+test('添付の指定忘れ、形式不正、上限超過で本文のみを送ってしまわない', async () => {
+  for (const change of [
+    { includePdf: false }, { includePdf: undefined }, { includePdf: 'true' }, { base64Data: undefined },
+    { base64Data: 'AQID' }, { base64Data: Buffer.from('%PDF-1.3\n未完了').toString('base64') },
+    { base64Data: 'JVBERi0xLjMK' + 'a'.repeat(6666668) }, { base64Data: 'JVBERi0xLjMK%%!!' },
+    { message: ' ' }, { message: 'あ'.repeat(65536) },
+  ]) {
+    const gas = app({ props: monthly });
+    assert.equal(gas.post({ ...await reviewed(gas), ...change }).status, 'error');
+    assert.deepEqual(gas.calls.map(c => c.options.method), ['get']);
+  }
+  const gas = app({ props: monthly, oversized: true });
+  assert.equal(gas.post(await reviewed(gas)).code, 'invalidFile');
+  assert.equal(gas.calls.length, 1);
+});
+
+test('添付はHTTP 200とファイルIDで成功。投稿拒否と成否不明を分け、再送も本文への切替もしない', async () => {
+  for (const [fileCode, fileBody, status] of [
+    [200, '{"file_id":"23"}', 'ok'], [200, '{"message_id":123}', 'unknown'],
+    [200, '{"file_id":[]}', 'unknown'], [200, '{"file_id":0}', 'unknown'], [200, 'private detail', 'unknown'],
+    [400, '', 'error'], [403, '', 'error'], [413, '', 'error'], [429, '', 'error'],
+    [408, '', 'unknown'], [500, '', 'unknown'], ['timeout', '', 'unknown'],
+  ]) {
+    const gas = app({ props: monthly, fileCode, fileBody });
+    const data = await reviewed(gas);
+    const reply = gas.post(data);
+    assert.equal(reply.status, status);
+    assert.doesNotMatch(JSON.stringify(reply), /private detail|file_id|mockPhoto|789/);
+    assert.equal(gas.post(data).code, 'expired');
+    assert.deepEqual(gas.calls.map(c => c.options.method), ['get', 'get', 'post']);
     assert.deepEqual(gas.logs, []);
   }
 });
