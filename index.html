@@ -20,7 +20,8 @@
 
   <!-- タイムライン照合のロジック（ブラウザ内だけで処理） -->
   <script src="timeline.js?v=3"></script>
-  <script src="work-periods.js?v=1"></script>
+  <script src="work-periods.js?v=2"></script>
+  <script src="photos.js?v=1"></script>
   <!-- 打刻（開始・終了報告の自動保存と、打刻との照合） -->
   <script src="punch.js?v=4"></script>
 
@@ -63,6 +64,7 @@
   <script type="text/babel">
     const { useState, useEffect, useRef, useCallback, useMemo } = React;
     const Work = window.KintaiWork;
+    const Photos = window.KintaiPhotos;
 
     /* ============================================================
        Constants
@@ -240,7 +242,7 @@
       return toReportMonth(getNow().date);
     }
 
-    const LOCATION_OPTIONS  = ['リモート', '出社', '混在'];
+    const LOCATION_OPTIONS  = ['リモート', '出社'];
     const LOCATION_ICONS    = { 'リモート': '🏠', '出社': '🏢', '混在': '🔀' };
     const DELIVERABLES_KEY  = 'kintai_v1_deliverables';
     const DELIVERABLE_TYPES = ['動画', 'アプリ', '画像', 'その他'];
@@ -266,23 +268,11 @@
       try { localStorage.setItem(AUTO_PUNCH_KEY, JSON.stringify(marks)); } catch {}
     }
 
-    /** 重複判定キー: ファイル名 + サイズ */
-    const fileKey = f => `${f.name}|${f.size}`;
-
     function formatBytes(bytes) {
       if (bytes < 1024)        return `${bytes} B`;
       if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
       return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
     }
-
-    const readAsBase64 = (file) => new Promise((resolve, reject) => {
-      const r = new FileReader();
-      r.onload  = ev => resolve(ev.target.result.split(',')[1]);
-      r.onerror = () => reject(new Error(`読み込み失敗: ${file.name}`));
-      r.readAsDataURL(file);
-    });
-
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     function makeDefaultForm() {
       const n = getNow();
@@ -299,6 +289,10 @@
 
     /** 旧データ(isRemote boolean)との後方互換 */
     function getLocation(entry) {
+      if (entry.periods?.length) {
+        const summary = Work.summarize(entry.periods);
+        if (!summary.error) return summary.location;
+      }
       if (entry.location) return entry.location;
       return entry.isRemote !== undefined ? (entry.isRemote ? 'リモート' : '出社') : 'リモート';
     }
@@ -539,7 +533,7 @@
                 {r.suggestion && r.suggestion.locations
                   ? r.suggestion.locations.map(loc => (
                       <button key={loc} onClick={() => onApply(r, { location: loc })}
-                        className="bg-white/80 hover:bg-white font-semibold px-2 py-1 rounded-lg">{loc}に</button>
+                        className="bg-white/80 hover:bg-white font-semibold px-2 py-1 rounded-lg">{loc === '混在' ? '出社も追加' : '出社に変更'}</button>
                     ))
                   : r.suggestion ? (
                       <button onClick={() => onApply(r)}
@@ -784,6 +778,671 @@
       );
     }
 
+    /* 写真の確認・登録・送信。確認だけの写真はこの画面を再読み込みするまでのメモリ内のみ。 */
+    function usePhotos({ configured, gasPost, sentKeys, setSentKeys, setMonth, toast }) {
+      const [items, setItems] = useState([]);
+      const [picked, setPicked] = useState([]);
+      const [openDay, setOpenDay] = useState('');
+      const [viewer, setViewer] = useState(null);
+      const [progress, setProgress] = useState('');
+      const [problem, setProblem] = useState('');
+      const [dbError, setDbError] = useState('');
+      const lock = useRef(false);
+      const revision = useRef(0);
+
+      const refresh = useCallback(async () => {
+        if (!Photos) return;
+        const call = ++revision.current;
+        try {
+          const list = await Photos.store.list();
+          if (call !== revision.current) return;
+          setItems(list.sort((a, b) => a.added - b.added));
+          setDbError('');
+        } catch {
+          setDbError('写真の保存先を開けません。空き容量やブラウザの設定を確認してください。');
+        }
+      }, []);
+      useEffect(() => {
+        refresh();
+        const update = () => { if (!document.hidden && !lock.current) refresh(); };
+        document.addEventListener('visibilitychange', update);
+        return () => document.removeEventListener('visibilitychange', update);
+      }, [refresh]);
+
+      const rememberSent = item => setSentKeys(prev =>
+        [...prev.filter(k => k !== item.id), item.id].slice(-200));
+
+      const importPhotos = async (source, { date, month } = {}) => {
+        const files = Array.from(source || []);
+        if (lock.current || !files.length) return;
+        lock.current = true;
+        setProblem('');
+        const registered = new Set(items.map(p => p.id));
+        const known = month ? registered : new Set(picked.map(p => p.item.id));
+        let added = 0, duplicate = 0, failed = 0, reason = '';
+        const saved = new Set();
+        try {
+          for (const [i, file] of files.entries()) {
+            setProgress((month ? '登録中 ' : '読み込み中 ') + (i + 1) + '/' + files.length);
+            try {
+              const prepared = file.item ? file : await Photos.prepare(file, date);
+              const { item, bytes } = prepared;
+              if (known.has(item.id)) { duplicate++; continue; }
+              known.add(item.id);
+              const past = prepared.past || sentKeys.includes(item.id) || sentKeys.includes(file.name + '|' + file.size);
+              if (month) {
+                const version = crypto.randomUUID();
+                const record = { ...item, month, status: past ? 'history' : 'pending',
+                  version, code: version.slice(0, 8), added: Date.now() + i };
+                if (!await Photos.store.register(record, bytes)) { duplicate++; continue; }
+                saved.add(item.id);
+              } else {
+                const preview = registered.has(item.id) ? { item: { id: item.id, day: item.day } } : { item, bytes, past };
+                setPicked(prev => [...prev, preview]);
+              }
+              added++;
+            } catch (err) {
+              failed++;
+              reason = err.name === 'QuotaExceededError' ? '端末の空き容量が不足しています。' :
+                err.name === 'Error' ? err.message : '写真を読み込めません。形式と空き容量を確認してください。';
+            }
+          }
+          if (month) {
+            await refresh();
+            setPicked(prev => prev.filter(p => !saved.has(p.item.id)));
+            if (added) setMonth(month);
+          }
+          const note = [added && (added + '枚を' + (month ? '成果物に登録しました' : '読み込みました')),
+            duplicate && ('重複 ' + duplicate + '枚を除外'), failed && (failed + '枚は追加できませんでした')].filter(Boolean).join('・');
+          if (failed) setProblem(note + '。' + reason);
+          toast(note, failed ? 'error' : added ? 'success' : 'info');
+        } finally {
+          lock.current = false;
+          setProgress('');
+        }
+      };
+
+      const update = async (item, patch) => {
+        if (lock.current) return;
+        lock.current = true;
+        setProblem('');
+        try {
+          const result = await Photos.store.change(item, patch);
+          if (!result) throw new Error();
+          if (patch?.status === 'sent') rememberSent(item);
+          if (patch?.month) setMonth(patch.month);
+          setViewer(null);
+        } catch {
+          setProblem('写真を更新できませんでした。最新の状態を確認してください。');
+          setViewer(null);
+        } finally {
+          await refresh();
+          lock.current = false;
+        }
+      };
+
+      const send = async (targets, month, caption) => {
+        if (lock.current || !configured) return false;
+        lock.current = true;
+        setProblem('');
+        let done = 0;
+        const show = () => setProgress('送信中 ' + done + '/' + targets.length);
+        show();
+        try {
+          await Photos.sendBatch({ items: targets, month, caption, post: gasPost, onSent(item, count) {
+            rememberSent(item);
+            done = count;
+            show();
+          } });
+          toast(done + '枚の送信処理が完了しました');
+        } catch (err) {
+          const message = err.name === 'Error' ? err.message : '保存状態とChatworkを確認してください';
+          setProblem(done + '/' + targets.length + '枚を処理しました。' + message);
+          toast('送信を中断しました', 'error');
+        } finally {
+          await refresh();
+          lock.current = false;
+          setProgress('');
+        }
+        return true;
+      };
+
+      const confirmShared = async targets => {
+        if (lock.current) return false;
+        lock.current = true;
+        setProblem('');
+        try {
+          await Photos.store.markShared(targets);
+          targets.forEach(rememberSent);
+          toast(targets.length + '枚を送信済みにしました');
+        } catch {
+          setProblem('送信状態を保存できませんでした。別の画面での変更や空き容量を確認してください。');
+        } finally {
+          await refresh();
+          lock.current = false;
+        }
+        return true;
+      };
+
+      const present = (list, item) => setViewer({ list, index: list.indexOf(item) });
+      const gallery = useMemo(() => Photos?.gallery(items, picked), [items, picked]);
+      const checkConnection = async () => {
+        if (!configured) return 'local';
+        const reply = await gasPost({ action: 'photoStatus' });
+        return reply.configured === true ? 'ready' : 'unset';
+      };
+      return { configured, items, ...gallery, clearReview: () => setPicked([]), viewer, setViewer, present, openDay, setOpenDay, progress,
+        busy: !!progress, problem, dbError, refresh, importPhotos, update, send, checkConnection, confirmShared };
+    }
+
+    function PhotoInput({ text, disabled, onFiles, secondary }) {
+      const ref = useRef(null);
+      return (
+        <>
+          <input type="file" ref={ref} multiple accept="image/*" aria-label={text} className="hidden"
+            disabled={disabled} onChange={e => {
+              const files = Array.from(e.target.files || []);
+              e.target.value = '';
+              onFiles(files);
+            }} />
+          <button type="button" disabled={disabled} onClick={() => ref.current.click()}
+            className={'w-full rounded-xl font-semibold disabled:opacity-50 ' +
+              (secondary ? 'bg-white border border-blue-200 text-blue-700 py-2.5' : 'bg-violet-600 text-white text-sm py-3')}>
+            <i className="fa-regular fa-images mr-2"></i>{text}
+          </button>
+        </>
+      );
+    }
+
+    function PhotoStatus({ photos }) {
+      return (
+        <div className="space-y-1 text-xs leading-relaxed" aria-live="polite">
+          {photos.progress && <div className="text-blue-700"><i className="fa-solid fa-spinner fa-spin mr-1"></i>{photos.progress}</div>}
+          {photos.problem && <div className="bg-amber-50 p-2 text-amber-900 rounded-lg">{photos.problem}</div>}
+          {photos.dbError && (
+            <div className="bg-amber-50 p-2 text-amber-900 rounded-lg">
+              {photos.dbError} <button className="underline" onClick={photos.refresh}>再読み込み</button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function DayPhotoButton({ date, photos }) {
+      const open = photos.openDay === date;
+      const count = photos.registered.filter(p => (p.day || p.viewDay) === date).length + photos.review.filter(p => p.item.day === date).length;
+      return (
+        <button type="button" aria-expanded={open} aria-controls="day-photos"
+          onClick={() => photos.setOpenDay(open ? '' : date)}
+          className="inline-flex items-center gap-1.5 rounded-xl text-blue-700 bg-blue-50 px-3 py-2.5 text-xs font-semibold">
+          <i className="fa-regular fa-image"></i>{date.slice(5).replace('-', '/')} の写真{count > 0 && '（' + count + '）'}
+          <i className={'fa-solid fa-chevron-' + (open ? 'up' : 'down')}></i>
+        </button>
+      );
+    }
+
+    function DayPhotos({ date, photos }) {
+      const [offset, setOffset] = useState(0);
+      const [marked, setMarked] = useState([]);
+      const [copied, setCopied] = useState('');
+      const day = Photos.shiftDay(date, offset);
+      const [y, m, d] = day.split('-').map(Number);
+      const searchDate = y + '年' + m + '月' + d + '日';
+      const loose = photos.review.filter(p => p.item.day === day);
+      const list = [...loose.map(p => p.item), ...photos.registered.filter(p => (p.day || p.viewDay) === day)];
+      const chosen = loose.filter(p => marked.includes(p.item.id));
+      useEffect(() => {
+        if (photos.busy) return;
+        const frame = requestAnimationFrame(() => {
+          document.getElementById('day-photos')?.closest('section')?.scrollIntoView({ block: 'start' });
+        });
+        return () => cancelAnimationFrame(frame);
+      }, [photos.busy, day]);
+      const days = photos.days.filter(d => ![-1, 0, 1].some(n => d === Photos.shiftDay(date, n)));
+      const move = n => { setOffset(n); setMarked([]); setCopied(''); };
+      const toggle = id => setMarked(prev => prev.includes(id) ? prev.filter(k => k !== id) : [...prev, id]);
+      return (
+        <div className="p-3 bg-blue-50 rounded-xl space-y-2 text-xs text-slate-700" id="day-photos">
+          <div className="flex items-center bg-blue-100 p-1 gap-1 rounded-xl">
+            {[-1, 0, 1].map(n => {
+              const d = Photos.shiftDay(date, n);
+              const count = photos.registered.filter(p => (p.day || p.viewDay) === d).length + photos.review.filter(p => p.item.day === d).length;
+              return (
+                <button key={n} type="button" aria-pressed={n === offset} onClick={() => move(n)}
+                  className={'flex-1 py-2 tabular-nums rounded-lg ' + (n === offset ? 'bg-white font-bold text-blue-800 shadow-sm' : '')}>
+                  {['前日', '当日', '翌日'][n + 1]}{count > 0 && ' ' + count + '枚'}
+                  <span className="block mt-0.5">{d.slice(5).replace('-', '/')}</span>
+                </button>
+              );
+            })}
+          </div>
+          {days.length > 0 && (
+            <select aria-label="ほかの日の写真" className="w-full p-2 rounded-lg bg-white"
+              value={days.includes(day) ? day : ''} onChange={e => move(e.target.value ? Math.round((Date.parse(e.target.value) - Date.parse(date)) / 86400000) : 0)}>
+              <option value="">ほかの撮影日を表示</option>
+              {days.map(d => <option key={d} value={d}>{d.replaceAll('-', '/')}</option>)}
+            </select>
+          )}
+          {offset !== 0 && <p>日報は{date.slice(5).replace('-', '/')}のままです。</p>}
+          <div className="flex gap-2 flex-wrap items-center">
+            <div className="flex-1 min-w-[110px]">
+              <PhotoInput text="写真を選んで見る" secondary disabled={photos.busy}
+                onFiles={files => photos.importPhotos(files, { date: day })} />
+            </div>
+            <a className="font-semibold text-blue-800 py-2.5 px-1" href={Photos.shortcutURL(day)}>
+              <i className="fa-solid fa-arrow-up-right-from-square mr-1"></i>iPhoneで探す
+            </a>
+          </div>
+          {!list.length && <p className="leading-relaxed">選んだ写真を撮影日で分けます。見るだけなら保存も送信もしません。</p>}
+          <PhotoStatus photos={photos} />
+          <details>
+            <summary className="text-blue-700 cursor-pointer py-1">「iPhoneで探す」の初回設定</summary>
+            <ol className="list-decimal ml-4 my-2 leading-relaxed space-y-1">
+              <li>「ショートカット」で「{Photos.SHORTCUT}」を作ります。</li>
+              <li>「ショートカットの入力」を日付に変換し、その日の開始と翌日の開始を作ります。</li>
+              <li>「写真を検索」で撮影日をこの期間に絞り、「クイックルック」で表示します。</li>
+            </ol>
+            <p>連携には日付だけを渡します。設定しない場合は「写真」で<span className="select-all font-semibold">{searchDate}</span>を検索できます。</p>
+            <div className="flex gap-x-4 items-center flex-wrap text-blue-700">
+              {navigator.clipboard?.writeText && <button type="button" className="py-2 underline" onClick={async () => {
+                try { await navigator.clipboard.writeText(searchDate); setCopied('コピーしました'); }
+                catch { setCopied('日付を長押ししてコピー'); }
+              }}>{copied || '日付をコピー'}</button>}
+              <a href="./docs/photos.html" target="_blank" rel="noreferrer" className="underline py-2">写真の使い方と設定手順</a>
+            </div>
+          </details>
+          {list.length > 0 && (
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {list.map((p, i) => (
+                <div key={p.id} className="shrink-0 w-24">
+                  <button type="button" className="block w-full" aria-label={(i + 1) + '枚目の写真を拡大'}
+                    onClick={() => photos.present(list, p)}>
+                    <img src={p.thumb} alt="" className="rounded-lg w-24 h-24 object-cover" />
+                  </button>
+                  {p.version ? <span className="block py-2 text-center text-teal-700">登録済み</span> : (
+                    <label className="flex gap-1.5 justify-center items-center py-2.5">
+                      <input type="checkbox" aria-label={(i + 1) + '枚目を成果物に選ぶ'} checked={marked.includes(p.id)}
+                        className="w-4 h-4 accent-violet-600" onChange={() => toggle(p.id)} />成果物
+                    </label>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {(loose.some(p => !p.item.captured) || list.some(p => p.viewDay)) && <p>撮影日不明の写真は{day.slice(5).replace('-', '/')}に表示しています。</p>}
+          {photos.days.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {loose.length > 0 && <button type="button" className="text-blue-700 px-1 py-2 underline"
+                onClick={() => setMarked(chosen.length === loose.length ? [] : loose.map(p => p.item.id))}>
+                {chosen.length === loose.length ? '選択を解除' : 'すべて選択'}
+              </button>}
+              {chosen.length > 0 ? (
+                <button type="button" disabled={photos.busy || !!photos.dbError} className="flex-1 bg-violet-600 text-white py-2.5 px-2 rounded-lg font-bold disabled:opacity-50"
+                  onClick={() => photos.importPhotos(chosen, { month: toReportMonth(day) })}>
+                  {chosen.length}枚を成果物に登録
+                </button>
+              ) : (
+                <button type="button" className="ml-auto text-slate-600 underline py-2" disabled={photos.busy}
+                  onClick={() => { photos.clearReview(); move(0); }}>確認用の写真をすべて外す</button>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function PhotoDialog({ title, onClose, children, sending }) {
+      const ref = useRef(null);
+      useEffect(() => {
+        const dialog = ref.current;
+        const overflow = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+        dialog.showModal();
+        return () => { dialog.close(); document.body.style.overflow = overflow; };
+      }, []);
+      return (
+        <dialog ref={ref} aria-label={title} onCancel={e => { e.preventDefault(); if (!sending) onClose(); }}
+          className="fixed inset-0 m-auto rounded-2xl p-0 max-h-[90dvh] w-[94vw] max-w-lg shadow-xl text-slate-800 backdrop:bg-slate-950/70">
+          <div className="sticky top-0 z-10 bg-white px-4 py-2 flex justify-between items-center border-b border-slate-100">
+            <h3 className="text-base font-bold">{title}</h3>
+            <button className="text-blue-700 text-sm p-2 disabled:opacity-40" onClick={onClose} disabled={sending}>閉じる</button>
+          </div>
+          {children}
+        </dialog>
+      );
+    }
+
+    function PhotoViewer({ photos }) {
+      const { viewer, setViewer } = photos;
+      const { list, index } = viewer;
+      const p = list[index];
+      const [url, setUrl] = useState('');
+      const [action, setAction] = useState('');
+      const [day, setDay] = useState(p.day);
+      useEffect(() => {
+        let active = true;
+        let next;
+        setUrl('');
+        setAction('');
+        setDay(p.day);
+        (async () => {
+          try {
+            const bytes = p.version ? await Photos.store.bytes(p.id) : photos.review.find(r => r.item.id === p.id)?.bytes;
+            if (!bytes) throw new Error();
+            if (!active) return;
+            next = URL.createObjectURL(new Blob([bytes], { type: p.mime }));
+            setUrl(next);
+          } catch {
+            if (active) setUrl(null);
+          }
+        })();
+        return () => { active = false; if (next) URL.revokeObjectURL(next); };
+      }, [p]);
+      const close = () => setViewer(null);
+      const step = n => setViewer({ list, index: index + n });
+      const registered = !!p.version;
+      const problem = p.status === 'sending' || p.status === 'history';
+      return (
+        <PhotoDialog title={p.day ? p.day.replaceAll('-', '/') + ' の写真' : '写真の確認'} onClose={close}>
+          <div className="p-3 space-y-3 text-sm">
+            <div className="bg-slate-950 rounded-xl flex items-center justify-center min-h-[30vh]">
+              {url ? <img src={url} alt="選択中の写真" className="max-h-[54dvh] w-full object-contain rounded-xl" /> :
+                <span className="text-white">{url === null ? '写真を表示できません' : '読み込み中…'}</span>}
+            </div>
+            <div className="flex justify-between items-center">
+              <button disabled={index === 0} className="text-blue-700 rounded-lg py-2 px-4 bg-blue-50 disabled:opacity-30" onClick={() => step(-1)}>前へ</button>
+              <span className="text-xs text-slate-500">{index + 1} / {list.length} 枚 ・ {formatBytes(p.size)}</span>
+              <button disabled={index === list.length - 1} className="text-blue-700 rounded-lg py-2 px-4 bg-blue-50 disabled:opacity-30" onClick={() => step(1)}>次へ</button>
+            </div>
+            {!registered ? (
+              <button type="button" disabled={photos.busy || !!photos.dbError}
+                onClick={() => {
+                  const picked = photos.review.find(r => r.item.id === p.id);
+                  if (picked) photos.importPhotos([picked], { month: toReportMonth(p.day) });
+                  close();
+                }} className="w-full py-3 bg-violet-600 disabled:opacity-40 text-white rounded-xl font-semibold">この写真を成果物に登録</button>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-600">{monthTitle(p.month)} ・ {p.captured ? '撮影日で表示' : p.day ? '指定した日で表示' : '日付の指定なし'}</p>
+                <p className="text-xs text-slate-500">送信ファイル名　{Photos.fileName(p)}</p>
+                {problem && (
+                  <div className="p-3 bg-amber-50 text-amber-950 rounded-xl space-y-2 text-xs">
+                    <p>{p.status === 'history' ? '以前送った可能性があります。' : '送信が完了したか分かりません。'}Chatworkを確認してから選んでください。</p>
+                    <div className="flex gap-2">
+                      <button className="py-2.5 bg-white rounded-lg flex-1 font-semibold" onClick={() => photos.update(p, { status: 'sent', sentAt: Date.now() })}>届いている</button>
+                      <button className="py-2.5 bg-white rounded-lg flex-1 font-semibold" onClick={() => photos.update(p, { status: 'pending' })}>未送信に戻す</button>
+                    </div>
+                  </div>
+                )}
+                {action === 'remove' ? (
+                  <div className="rounded-xl bg-red-50 p-3 space-y-2">
+                    <p className="text-xs">この端末の成果物から外します。元の写真や送信済みの投稿は残ります。</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button className="py-2" onClick={() => setAction('')}>キャンセル</button>
+                      <button className="py-2 rounded-lg bg-red-600 text-white" onClick={() => photos.update(p, null)}>登録を削除</button>
+                    </div>
+                  </div>
+                ) : action === 'date' ? (
+                  <div className="rounded-xl bg-slate-50 p-3 space-y-2">
+                    <label className="block text-xs">日報に表示する日
+                      <input type="date" className="block w-full bg-white p-2 mt-1 rounded-lg" value={day} onChange={e => setDay(e.target.value)} />
+                    </label>
+                    {day && <p className="text-xs">{monthTitle(toReportMonth(day))}の成果物になります。</p>}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button onClick={() => setAction('')}>キャンセル</button>
+                      <button disabled={!day} className="rounded-lg bg-blue-600 text-white py-2 disabled:opacity-40"
+                        onClick={() => photos.update(p, { day, month: toReportMonth(day), captured: false })}>日付を保存</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between flex-wrap text-xs">
+                    <button className="text-blue-700 py-2.5" onClick={() => setAction('date')}>日付・月度を変更</button>
+                    {p.status === 'sent' && <button className="text-slate-500 underline py-2.5"
+                      onClick={() => setAction('resend')}>もう一度送るには</button>}
+                    <button className="text-red-600 py-2.5" onClick={() => setAction('remove')}>登録を外す</button>
+                  </div>
+                )}
+                {action === 'resend' && (
+                  <div className="text-xs bg-amber-50 rounded-lg p-3">
+                    <p>Chatworkへの到着を確認してください。未送信に戻すと次の送信対象に入ります。</p>
+                    <button className="underline py-2" onClick={() => photos.update(p, { status: 'pending' })}>未送信に戻す</button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </PhotoDialog>
+      );
+    }
+
+    function SharePhotos({ chosen, sent, sending }) {
+      const [prepared, setPrepared] = useState(null);
+      const [error, setError] = useState('');
+      const [offered, setOffered] = useState(false);
+      const [opening, setOpening] = useState(false);
+      // 選択が変わると別のコンポーネントになる。古いPDFを共有させない。
+      useEffect(() => {
+        const controller = new AbortController();
+        let url;
+        Photos.makeShareFile(chosen, controller.signal).then(file => {
+          if (controller.signal.aborted || !file) return;
+          url = URL.createObjectURL(file);
+          let supported = false;
+          try { supported = !!navigator.share && navigator.canShare?.({ files: [file] }); } catch {}
+          setPrepared({ file, url, supported });
+        }).catch(e => {
+          if (!controller.signal.aborted) setError(e.name === 'Error' ? e.message : '共有ファイルを作れません。写真の枚数を減らしてみてください。');
+        });
+        return () => {
+          controller.abort();
+          if (url) URL.revokeObjectURL(url);
+        };
+      }, []);
+      const share = async () => {
+        if (opening) return;
+        setOpening(true);
+        setError('');
+        try {
+          await navigator.share({ files: [prepared.file] });
+          setOffered(true);
+        } catch (e) {
+          if (e.name !== 'AbortError') setError('共有を開けませんでした。ファイルを保存してChatworkで添付できます。');
+        } finally {
+          setOpening(false);
+        }
+      };
+      const fileType = chosen.length === 1 ? '写真' : 'PDF';
+      const primary = 'block text-center w-full bg-violet-600 text-white rounded-xl font-bold py-3.5 disabled:opacity-50';
+      return (
+        <div className="space-y-2">
+          <p className="text-xs text-slate-600 leading-relaxed">
+            {chosen.length > 1 && '選んだ写真を1ページに1枚ずつ、1つのPDFにまとめます。'}
+            {prepared?.supported ? '共有先でChatworkと送る相手を選んでください。' : '保存したファイルをChatworkで添付できます。'}
+          </p>
+          {error && <p role="alert" className="rounded-lg bg-amber-50 text-amber-900 text-xs p-2">{error}</p>}
+          {prepared ? (
+            <div className="space-y-1 text-center">
+              {prepared.supported && (
+                <button type="button" disabled={opening || sending} className={primary} onClick={share}>
+                  <i className="fa-solid fa-arrow-up-from-bracket mr-2"></i>
+                  {chosen.length > 1 ? chosen.length + '枚をPDFで共有' : '写真を共有'}
+                </button>
+              )}
+              <a href={prepared.url} download={prepared.file.name} onClick={() => setOffered(true)}
+                className={prepared.supported ? 'inline-block py-2 text-xs underline text-blue-700' : primary}>
+                {fileType}を保存（{formatBytes(prepared.file.size)}）
+              </a>
+            </div>
+          ) : !error && <p role="status" className="text-sm text-violet-700 py-2">{fileType}を準備中…</p>}
+          {offered && (
+            <div className="bg-teal-50 text-teal-900 text-xs p-3 rounded-xl">
+              <p>Chatworkに届いたことを確認してから押してください。閉じると未送信のまま残ります。</p>
+              <button type="button" disabled={sending} onClick={sent}
+                className="mt-2 bg-teal-700 font-semibold text-white w-full rounded-lg py-3">到着を確認・{chosen.length}枚を送信済みにする</button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function SendPhotos({ photos, month, targets, close }) {
+      const [ids, setIds] = useState(() => targets.map(p => p.id));
+      const [caption, setCaption] = useState('');
+      const chosen = targets.filter(p => ids.includes(p.id));
+      const [sending, setSending] = useState(false);
+      const [connection, setConnection] = useState(photos.configured ? 'checking' : 'local');
+      const [manual, setManual] = useState(false);
+      useEffect(() => {
+        let active = true;
+        photos.checkConnection().then(state => {
+          if (active) setConnection(state);
+        }).catch(() => { if (active) setConnection('offline'); });
+        return () => { active = false; };
+      }, []);
+      const direct = connection === 'ready' && !manual;
+      const submit = async () => {
+        if (sending || !chosen.length || !direct) return;
+        setSending(true);
+        if (await photos.send(chosen, month, caption)) close();
+        setSending(false);
+      };
+      return (
+        <PhotoDialog title="Chatworkへの送信確認" onClose={close} sending={sending}>
+          <div className="text-sm p-4 space-y-3">
+            <p>{monthTitle(month)}の写真から、送るものを選んでください。</p>
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">{chosen.length}枚を選択中</span>
+              <button className="text-blue-700 text-xs p-2" disabled={sending}
+                onClick={() => setIds(chosen.length === targets.length ? [] : targets.map(p => p.id))}>
+                {chosen.length === targets.length ? '選択を解除' : 'すべて選択'}
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {targets.map((p, i) => (
+                <label key={p.id} className="relative">
+                  <img src={p.thumb} alt="" className={'rounded-lg object-cover w-full aspect-square ' + (ids.includes(p.id) ? '' : 'opacity-40')} />
+                  <span className="block text-center text-xs text-slate-600 pt-1">{p.day ? p.day.slice(5).replace('-', '/') : '日付なし'}</span>
+                  <input type="checkbox" aria-label={(i + 1) + '枚目を送信'} disabled={sending}
+                    checked={ids.includes(p.id)} className="absolute top-1.5 left-1.5 w-5 h-5 accent-violet-600"
+                    onChange={() => setIds(ids.includes(p.id) ? ids.filter(k => k !== p.id) : [...ids, p.id])} />
+                </label>
+              ))}
+            </div>
+            {connection === 'ready' && (
+              <div className="flex p-1 gap-1 rounded-xl bg-slate-100 text-xs">
+                {['写真を直接送信', '共有・保存'].map((label, i) => (
+                  <button key={label} disabled={sending} onClick={() => setManual(i === 1)} aria-pressed={manual === (i === 1)}
+                    className={'flex-1 py-2.5 rounded-lg ' + (manual === (i === 1) ? 'font-semibold shadow-sm bg-white text-violet-800' : 'text-slate-600')}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {direct ? (
+              <>
+                <label className="block text-xs text-slate-600">コメント（任意、最初の写真に付きます）
+                  <input type="text" value={caption} disabled={sending} maxLength={65000} onChange={e => setCaption(e.target.value)}
+                    className="mt-1.5 rounded-xl border border-slate-200 bg-slate-50 w-full p-2.5" />
+                </label>
+                <p className="text-xs text-slate-600">GASに設定したチャットに1枚ずつ送ります。完了するまでこの画面を開いたままにしてください。</p>
+                <div className="sticky bottom-0 bg-white py-1">
+                  <button type="button" disabled={!chosen.length || sending}
+                    className="w-full bg-violet-600 text-white rounded-xl font-bold py-3.5 disabled:opacity-50" onClick={submit}>
+                    {sending ? (photos.progress || '準備中…') : chosen.length + '枚をChatworkに送信する'}
+                  </button>
+                </div>
+              </>
+            ) : connection === 'checking' ? (
+              <p role="status" className="text-xs text-slate-600">Chatworkの送信設定を確認中…</p>
+            ) : (
+              <>
+                {connection !== 'ready' && <p className="text-xs text-slate-600 bg-slate-50 rounded-lg p-2">
+                  {connection === 'offline' ? '接続を確認できません。' : 'Chatworkへの直接送信は未設定です。'}共有または保存をお使いください。
+                </p>}
+                {chosen.length > 0 && (
+                  <SharePhotos key={ids.join(',')} chosen={chosen} sending={sending} sent={async () => {
+                    setSending(true);
+                    if (await photos.confirmShared(chosen)) close();
+                    setSending(false);
+                  }} />
+                )}
+              </>
+            )}
+          </div>
+        </PhotoDialog>
+      );
+    }
+
+    function PhotoQueue({ photos, month, onMonth }) {
+      const [targets, setTargets] = useState(null);
+      const [dragging, setDragging] = useState(false);
+      const all = photos.items.filter(p => p.month === month);
+      const pending = Photos.targetsFor(all, month);
+      const sent = all.filter(p => p.status === 'sent');
+      const unknown = all.filter(p => ['history', 'sending'].includes(p.status));
+      const other = [...new Set(photos.items.filter(p => p.month !== month && p.status !== 'sent').map(p => p.month))].sort();
+      const disabled = photos.busy || !!photos.dbError;
+      const pick = files => { if (!disabled) photos.importPhotos(files, { month }); };
+      const grid = (rows, label) => (
+        <div className="grid grid-cols-3 min-[370px]:grid-cols-4 gap-2 mt-2">
+          {rows.map((p, i) => (
+            <button key={p.id} type="button" disabled={photos.busy} onClick={() => photos.present(rows, p)}
+              aria-label={label + 'の写真 ' + (i + 1) + '枚目'} className="min-w-0">
+              <img src={p.thumb} loading="lazy" alt="" className="w-full aspect-square object-cover rounded-lg bg-slate-100" />
+              <span className="block mt-1 text-[11px] text-slate-600">{p.day ? p.day.slice(5).replace('-', '/') : '日付なし'}</span>
+            </button>
+          ))}
+        </div>
+      );
+      return (
+        <section aria-label="写真の成果物" className="bg-white rounded-2xl shadow-sm p-4 space-y-3">
+          <div className="flex items-center justify-between gap-1">
+            <h2 className="text-sm font-bold text-slate-800"><i className="fa-regular fa-images text-violet-600 mr-2"></i>写真の成果物</h2>
+            <span className="text-xs font-semibold text-violet-800 bg-violet-50 rounded-full px-2 py-1">未送信 {pending.length}枚</span>
+          </div>
+          <div onDragOver={e => { e.preventDefault(); setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={e => { e.preventDefault(); setDragging(false); pick(e.dataTransfer.files); }}
+            className={'rounded-xl border border-dashed p-2 ' + (dragging ? 'border-violet-600 bg-violet-100' : 'bg-violet-50 border-violet-200')}>
+            <PhotoInput text="写真を選んで登録" disabled={disabled} onFiles={pick} />
+            <p className="text-xs text-center mt-2 text-violet-800">複数選択・ドロップ可　{monthTitle(month)}に登録</p>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-600">写真のコピーはこの端末に保存します。登録時には送りません。送る写真は後から選べます。</p>
+          <PhotoStatus photos={photos} />
+          {pending.length > 0 && (
+            <div className="space-y-2">
+              {grid(pending, '未送信')}
+              <p className="text-[11px] text-slate-500">タップで拡大・日付の変更・登録解除</p>
+              <button className="flex w-full items-center justify-center gap-2 py-3 rounded-xl bg-slate-800 text-white font-bold text-sm disabled:opacity-40"
+                onClick={() => setTargets(pending)} disabled={disabled}>
+                <i className="fa-regular fa-paper-plane"></i>まとめて送る写真を確認（{pending.length}枚）
+              </button>
+            </div>
+          )}
+          {!!unknown.length && (
+            <div className="p-2.5 bg-amber-50 text-amber-950 rounded-xl text-xs">
+              <b>要確認 {unknown.length}枚</b>　送信対象から外しています。Chatworkを確認して写真をタップしてください。
+              {grid(unknown, '要確認')}
+            </div>
+          )}
+          {!!sent.length && (
+            <details className="rounded-lg text-xs text-slate-600 border border-slate-200 p-2">
+              <summary className="py-1.5 cursor-pointer font-semibold">送信処理済み {sent.length}枚</summary>
+              <p>送信先のChatworkで到着を確認してください。</p>
+              {grid(sent, '送信処理済み')}
+            </details>
+          )}
+          {!!other.length && (
+            <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
+              ほかの月の未送信・要確認
+              {other.map(m => <button key={m} className="text-blue-700 underline py-2" onClick={() => onMonth(m)}>{monthTitle(m)}</button>)}
+            </div>
+          )}
+          {targets && <SendPhotos photos={photos} month={month} targets={targets} close={() => setTargets(null)} />}
+        </section>
+      );
+    }
+
     function App() {
       /* ---------- State ---------- */
       const [entries,     setEntries]     = useState(() => {
@@ -805,13 +1464,9 @@
       });
       const [deliverableForm,  setDeliverableForm]  = useState({ type: '動画', title: '', url: '', description: '' });
       const [deliverableMonth, setDeliverableMonth] = useState(getCurrentReportMonth());
-      const [imageItems,       setImageItems]       = useState([]); // [{ key, file, url }]
-      const [imageCaption,     setImageCaption]     = useState('');
-      const [sendingImages,    setSendingImages]    = useState(null); // { done, total } | null
       const [sentImageKeys,    setSentImageKeys]    = useState(() => {
         try { return JSON.parse(localStorage.getItem(SENT_IMAGES_KEY) || '[]'); } catch { return []; }
       });
-      const [isDragOver,       setIsDragOver]       = useState(false);
       const [accessKey,        setAccessKey]        = useState(() => {
         try { return localStorage.getItem(ACCESS_KEY_KEY) || ''; } catch { return ''; }
       });
@@ -848,7 +1503,6 @@
       const lastRemote = useRef(null); // 同じファイルを使って連続で入力する間だけ
 
       const pdfRef    = useRef(null);
-      const imageRef  = useRef(null);
       const backupRef = useRef(null);
       const entriesRef = useRef(entries);
       const formRef = useRef(form);
@@ -859,7 +1513,6 @@
       const editedTimes = useRef(new Set());
       const lastSyncAt = useRef(0);
       const syncFnRef  = useRef(null);
-      const dragDepth = useRef(0);
       const toastTimer = useRef(null);
 
       /* ---------- Persist entries ---------- */
@@ -897,7 +1550,7 @@
       }, []);
 
       /* ---------- Form handlers ---------- */
-      const TIME_FIELDS = new Set(['startTime', 'endTime', 'breakTime', 'overtime']);
+      const TIME_FIELDS = new Set(['startTime', 'endTime', 'breakTime']);
 
       const handleFormChange = (field, value) => {
         if (field === 'startTime' || field === 'endTime') editedTimes.current.add(field);
@@ -951,6 +1604,8 @@
         }
         const deemedMins = getDeemedMins(form.category);
         const location = form.category === '欠勤' ? '' : (fields.location || 'リモート');
+        // 時間外は新規には記録しない。過去の記録をほかの項目の編集で消さない。
+        fields.overtime = isTimeOff(form.category) ? '00:00' : original?.overtime || '00:00';
         const notes = original && parseTasks(original.notes).join(', ') === selectedTasks.join(', ')
           ? original.notes || '' : selectedTasks.join(', ');
         const entry = { ...fields, location, notes, actualMins: curActualMins, deemedMins, id: editingId || nextEntryId(entries) };
@@ -1084,8 +1739,14 @@
       const applySuggestion = (row, extra = {}) => {
         const { locations, ...fields } = row.suggestion || {};
         if (row.entry) {
-          editEntry(entries.find(e => e.id === row.entry.id) || row.entry);
-          setForm(prev => ({ ...prev, ...fields, ...extra }));
+          const saved = entries.find(e => e.id === row.entry.id) || row.entry;
+          editEntry(saved);
+          if (extra.location === '混在' && row.officeDay) {
+            // 場所だけを「混在」に変えず、リモートを残して会社の時間を確認する。
+            setForm(prev => ({ ...prev, periods: [...Work.forDay(saved), ...Work.forDay(null, row.officeDay)] }));
+          } else {
+            setForm(prev => ({ ...prev, ...fields, ...extra }));
+          }
         } else {
           resetForm();
           setForm({ ...makeDefaultForm(), date: row.date, ...fields, ...extra });
@@ -1122,12 +1783,20 @@
         const res = await fetch(gasUrl.trim(), {
           method:   'POST',
           redirect: 'follow',
+          // 写真の応答が来ない場合も「要確認」にして、再投稿せずに画面を戻す。
+          signal: payload.action === 'uploadFile' ? window.AbortSignal?.timeout?.(120000) :
+            payload.action === 'photoStatus' ? window.AbortSignal?.timeout?.(8000) : undefined,
           headers:  { 'Content-Type': 'text/plain' },
           body:     JSON.stringify({ ...payload, key: accessKey.trim() }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-        if (json.status !== 'ok') throw new Error(json.message || '送信に失敗しました');
+        if (json.status !== 'ok' || (payload.action === 'uploadFile' && json.uploaded !== true)) {
+          const error = new Error(json.message || '送信に失敗しました');
+          error.rejected = json.status === 'error';
+          error.code = json.code;
+          throw error;
+        }
         return json;
       };
 
@@ -1497,122 +2166,8 @@
         }
       };
 
-      /** ファイル選択・ドロップ共通の追加処理（画像以外と重複はスキップ） */
-      const addFiles = (fileList) => {
-        const incoming = Array.from(fileList || []);
-        if (incoming.length === 0) return;
-
-        const images   = incoming.filter(f => f.type.startsWith('image/'));
-        const notImage = incoming.length - images.length;
-
-        const seen  = new Set(imageItems.map(it => it.key));
-        const added = [];
-        let dup = 0;
-        images.forEach(f => {
-          const key = fileKey(f);
-          if (seen.has(key)) { dup++; return; }
-          seen.add(key);
-          added.push({ key, file: f, url: URL.createObjectURL(f) });
-        });
-
-        if (added.length > 0) setImageItems(prev => [...prev, ...added]);
-
-        if (notImage > 0) {
-          showToast(`画像以外の ${notImage} 件をスキップしました`, 'error');
-        } else if (dup > 0 && added.length === 0) {
-          showToast(dup === 1 ? '同じ画像が既に追加されています' : `重複 ${dup} 件をスキップしました`, 'info');
-        } else if (dup > 0) {
-          showToast(`${added.length} 件を追加（重複 ${dup} 件をスキップ）`, 'info');
-        }
-      };
-
-      /** ファイル選択から追加（選び直しできるよう毎回inputをクリア） */
-      const addImageFile = (fileList) => {
-        const picked = Array.from(fileList || []);
-        if (imageRef.current) imageRef.current.value = '';
-        addFiles(picked);
-      };
-
-      /* ---------- ドラッグ＆ドロップ ---------- */
-      const handleDragEnter = (e) => {
-        e.preventDefault();
-        dragDepth.current += 1;
-        setIsDragOver(true);
-      };
-
-      const handleDragOver = (e) => {
-        e.preventDefault();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-      };
-
-      const handleDragLeave = (e) => {
-        e.preventDefault();
-        dragDepth.current -= 1;
-        if (dragDepth.current <= 0) {
-          dragDepth.current = 0;
-          setIsDragOver(false);
-        }
-      };
-
-      const handleDrop = (e) => {
-        e.preventDefault();
-        dragDepth.current = 0;
-        setIsDragOver(false);
-        addFiles(e.dataTransfer && e.dataTransfer.files);
-      };
-
-      const removeImageFile = (key) => {
-        const target = imageItems.find(it => it.key === key);
-        if (target) URL.revokeObjectURL(target.url);
-        setImageItems(prev => prev.filter(it => it.key !== key));
-      };
-
-      const clearImageFiles = () => {
-        imageItems.forEach(it => URL.revokeObjectURL(it.url));
-        setImageItems([]);
-        if (imageRef.current) imageRef.current.value = '';
-      };
-
-      /** 過去に送信済みのファイルをリストから外す */
-      const dropSentImageFiles = () => {
-        const keep = [], drop = [];
-        imageItems.forEach(it => (sentImageKeys.includes(it.key) ? drop : keep).push(it));
-        drop.forEach(it => URL.revokeObjectURL(it.url));
-        setImageItems(keep);
-      };
-
-      /** まとめて順次送信（Chatwork上での並び順を安定させるため間隔を空ける） */
-      const sendImages = async () => {
-        if (sendingImages) return;
-        if (imageItems.length === 0) { showToast('画像を追加してください', 'error'); return; }
-        if (!gasReady()) return;
-
-        const targets = [...imageItems];
-        const total   = targets.length;
-        setSendingImages({ done: 0, total });
-        try {
-          for (let i = 0; i < total; i++) {
-            const file    = targets[i].file;
-            const base64  = await readAsBase64(file);
-            const num     = total > 1 ? `（${i + 1}/${total}）` : '';
-            const message = i === 0 ? `${imageCaption}${num}` : num;
-            await gasPost({ action: 'uploadFile', base64Data: base64, fileName: file.name, mimeType: file.type, message });
-            setSendingImages({ done: i + 1, total });
-            if (i < total - 1) await sleep(700);
-          }
-          const keys = targets.map(it => it.key);
-          setSentImageKeys(prev => [...prev.filter(k => !keys.includes(k)), ...keys].slice(-200));
-          targets.forEach(it => URL.revokeObjectURL(it.url));
-          setImageItems([]);
-          setImageCaption('');
-          if (imageRef.current) imageRef.current.value = '';
-          showToast(`画像 ${total} 件を送信しました`);
-        } catch (err) {
-          showToast(`画像の送信に失敗: ${err.message || err}`, 'error');
-        } finally {
-          setSendingImages(null);
-        }
-      };
+      const photos = usePhotos({ configured: gasConfigured(), gasPost, sentKeys: sentImageKeys, setSentKeys: setSentImageKeys,
+        setMonth: setDeliverableMonth, toast: showToast });
 
       /* ---------- PDF export ---------- */
       // 印刷用の複製だけを整える。canvasの高さが決まる前に改ページの余白を確保する。
@@ -1780,6 +2335,7 @@
       return (
         <div className="max-w-lg mx-auto">
           <Toast toast={toast} />
+          {photos.viewer && <PhotoViewer photos={photos} />}
 
 
           {/* 削除確認モーダル */}
@@ -1824,7 +2380,7 @@
             </div>
             <nav className="flex">
               {TABS.map(t => (
-                <button key={t.id} onClick={() => setTab(t.id)}
+                <button key={t.id} onClick={() => { if (t.id !== tab) window.scrollTo(0, 0); setTab(t.id); }}
                   className={`flex-1 py-2.5 flex flex-col items-center gap-0.5 text-xs font-medium border-b-2 transition-colors ${
                     tab === t.id
                       ? 'border-blue-500 text-blue-600'
@@ -1848,11 +2404,15 @@
                 {/* 入力フォームカード */}
                 <div className="bg-white rounded-2xl shadow-sm p-4 space-y-4">
                   {homeChoice ? (
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between flex-wrap gap-1">
                       <h2 className="font-bold text-sm text-slate-700">
-                        {form.date.replaceAll('-', '/')}（{makeDayLabel(form.date).dn}） {form.category}
+                        {form.date.replaceAll('-', '/')}（{makeDayLabel(form.date).dn}）
                       </h2>
-                      <button onClick={backToList} className="text-xs text-slate-600 underline py-1">取りやめる</button>
+                      <select aria-label="区分" value={form.category} onChange={e => handleFormChange('category', e.target.value)}
+                        className="h-10 rounded-lg border border-slate-200 bg-slate-50 p-1 text-slate-700">
+                        <option>出勤</option><option>休日出勤</option>
+                      </select>
+                      <button onClick={backToList} className="text-xs text-slate-600 underline py-2">取りやめる</button>
                     </div>
                   ) : (
                     <>
@@ -1899,13 +2459,12 @@
                         { field: 'startTime', label: '実始業' },
                         { field: 'endTime',   label: '実終業' },
                         { field: 'breakTime', label: '休憩'   },
-                        { field: 'overtime',  label: '時間外・深夜' },
                       ].map(({ field, label }) => {
                         const disabled = isTimeOff(form.category);
                         return (
                           <div key={field}>
-                            <label className="block text-xs font-semibold text-slate-500 mb-1.5">{label}</label>
-                            <input type="time" value={form[field]} disabled={disabled}
+                            <label htmlFor={'work-' + field} className="block text-xs font-semibold text-slate-500 mb-1.5">{label}</label>
+                            <input id={'work-' + field} type="time" value={form[field]} disabled={disabled}
                               step="1800"
                               onChange={e => handleFormChange(field, e.target.value)}
                               className={`w-full border rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 transition-colors ${
@@ -1916,6 +2475,16 @@
                           </div>
                         );
                       })}
+                      {!isTimeOff(form.category) && (
+                        <label className="text-xs font-semibold text-slate-500">勤務場所
+                          <select value={form.location || 'リモート'}
+                            onChange={e => handleFormChange('location', e.target.value)}
+                            className="block mt-1.5 h-[48px] w-full border border-slate-200 bg-slate-50 rounded-xl px-2 text-slate-800">
+                            {form.location === '混在' && <option value="混在">混在（内訳なし）</option>}
+                            {LOCATION_OPTIONS.map(l => <option key={l} value={l}>{LOCATION_ICONS[l]} {l}</option>)}
+                          </select>
+                        </label>
+                      )}
                     </div>
                   )}
 
@@ -1925,10 +2494,11 @@
                       <p role="alert" className="text-xs text-amber-800">{split.error}</p>
                     ) : (
                       <div className="bg-blue-50 rounded-xl px-3 py-2.5 text-xs text-blue-900 tabular-nums">
-                        <div className="flex items-center justify-between gap-1 flex-wrap">
-                          <span>出社 {minsToHHMM(split.officeMins)}　リモート {minsToHHMM(split.remoteMins)}</span>
+                        <div className="flex items-center justify-between gap-1 flex-wrap" role="status">
+                          <span className="font-bold">勤務場所　{split.location}<span className="ml-1 font-normal text-blue-700">（自動）</span></span>
                           <strong className="text-base">実働 {minsToHHMM(split.actualMins)}</strong>
                         </div>
+                        <div className="mt-1">出社 {minsToHHMM(split.officeMins)}　リモート {minsToHHMM(split.remoteMins)}</div>
                         {split.gapMins > 0 && <div className="mt-1">移動などの空き時間 {minsToHHMM(split.gapMins)} は除外</div>}
                       </div>
                     )
@@ -1960,83 +2530,49 @@
                     </button>
                   )}
 
-                  {/* 在宅からの追加では、作業を変えなければ詳細を開かずに保存できる */}
-                  <details open={!split} className="group">
-                    <summary className={split ? 'text-xs font-semibold text-slate-600 cursor-pointer py-1' : 'hidden'}>
-                      作業内容・時間外など{selectedTasks.length > 0 && '（' + selectedTasks.length + '件）'}
-                    </summary>
-                    {split && (
-                      <div className="grid grid-cols-2 gap-2 text-xs mt-2 mb-3">
-                        {homeChoice && (
-                          <label>区分
-                            <select value={form.category} onChange={e => handleFormChange('category', e.target.value)}
-                              className="block w-full mt-1 p-2 rounded-lg bg-slate-50">
-                              <option>出勤</option><option>休日出勤</option>
-                            </select>
-                          </label>
-                        )}
-                        <label>時間外・深夜
-                          <input type="time" value={form.overtime} step="1800"
-                            onChange={e => handleFormChange('overtime', e.target.value)}
-                            className="block w-full min-w-0 mt-1 p-2 rounded-lg bg-slate-50" />
-                        </label>
-                      </div>
-                    )}
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="text-xs font-semibold text-slate-500">作業内容</label>
-                      {selectedTasks.length > 0 && (
-                        <span className="text-xs text-blue-500 font-semibold">{selectedTasks.length}件選択中</span>
-                      )}
+                  <section aria-label="作業内容" className="space-y-2 scroll-mt-32">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="font-bold text-sm text-slate-700">
+                        作業内容
+                        {selectedTasks.length > 0 && <span className="ml-2 text-xs text-blue-600">{selectedTasks.length}件</span>}
+                      </h3>
+                      {form.date && Photos && <DayPhotoButton date={form.date} photos={photos} />}
                     </div>
-                    <div className="border border-slate-200 bg-slate-50 rounded-xl p-3 space-y-2.5">
-                      {[...new Set([...DEFAULT_TASKS, ...customTasks, ...selectedTasks])].map(task => (
-                        <label key={task} className="flex items-center gap-2.5 cursor-pointer select-none">
-                          <input type="checkbox"
-                            checked={selectedTasks.includes(task)}
-                            onChange={() => toggleTask(task)}
-                            className="w-5 h-5 rounded accent-blue-500 cursor-pointer shrink-0" />
-                          <span className="text-slate-700 flex-1 leading-snug">{task}</span>
-                          {customTasks.includes(task) && (
-                            <button type="button" onClick={() => removeCustomTask(task)}
-                              className="w-6 h-6 flex items-center justify-center rounded-lg text-slate-300 hover:text-red-400 hover:bg-red-50 transition-colors shrink-0">
-                              <i className="fa-solid fa-xmark text-xs"></i>
-                            </button>
-                          )}
-                        </label>
-                      ))}
-                      {/* 追加入力 */}
-                      <div className="flex gap-2 pt-1.5 border-t border-slate-200 mt-1">
-                        <input type="text" value={newTaskInput}
-                          onChange={e => setNewTaskInput(e.target.value)}
-                          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addCustomTask(); } }}
-                          placeholder="新しい作業内容..."
-                          className="flex-1 border border-slate-200 bg-white rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 min-w-0" />
-                        <button type="button" onClick={addCustomTask}
-                          className="shrink-0 bg-slate-600 hover:bg-slate-700 active:bg-slate-800 text-white font-bold px-3 py-2 rounded-lg transition-colors text-sm">
-                          <i className="fa-solid fa-plus mr-1"></i>追加
-                        </button>
-                      </div>
+                    {form.date && photos.openDay === form.date && <DayPhotos key={form.date} date={form.date} photos={photos} />}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {[...new Set([...DEFAULT_TASKS, ...customTasks, ...selectedTasks])].map(task => {
+                        const checked = selectedTasks.includes(task);
+                        return (
+                          <div key={task} className={'flex items-center border rounded-xl min-w-0 ' +
+                            (checked ? 'bg-blue-50 text-blue-800 border-blue-300' : 'bg-slate-50 text-slate-700 border-slate-200')}>
+                            <label className="flex flex-1 items-center gap-2 px-2 py-2 min-w-0 min-h-[42px] cursor-pointer select-none">
+                              <input type="checkbox" checked={checked} onChange={() => toggleTask(task)}
+                                className="w-4 h-4 rounded accent-blue-500 cursor-pointer shrink-0" />
+                              <span className="text-sm leading-snug break-words min-w-0">{task}</span>
+                            </label>
+                            {customTasks.includes(task) && (
+                              <button type="button" onClick={() => removeCustomTask(task)}
+                                aria-label={task + 'を作業項目から削除'}
+                                className="w-8 h-10 text-slate-400 hover:text-red-500 shrink-0">
+                                <i className="fa-solid fa-xmark text-xs"></i>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                    {selectedTasks.length > 0 && (
-                      <p className="text-xs text-slate-400 mt-1.5 px-1">
-                        保存値: {selectedTasks.join(', ')}
-                      </p>
-                    )}
-                  </details>
-
-                  {/* 場所（欠勤時は非表示） */}
-                  {form.category !== '欠勤' && !split && (
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-500 mb-1.5">場所</label>
-                      <select value={form.location || 'リモート'}
-                        onChange={e => handleFormChange('location', e.target.value)}
-                        className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 focus:bg-white transition-colors appearance-none">
-                        {LOCATION_OPTIONS.map(l => (
-                          <option key={l} value={l}>{LOCATION_ICONS[l]} {l}</option>
-                        ))}
-                      </select>
+                    <div className="flex gap-2">
+                      <input type="text" value={newTaskInput} aria-label="新しい作業内容"
+                        onChange={e => setNewTaskInput(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); addCustomTask(); } }}
+                        placeholder="新しい作業内容..."
+                        className="flex-1 border border-slate-200 bg-white rounded-xl px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 min-w-0" />
+                      <button type="button" onClick={addCustomTask}
+                        className="shrink-0 bg-slate-600 hover:bg-slate-700 text-white font-bold px-3 py-2 rounded-xl text-sm">
+                        <i className="fa-solid fa-plus mr-1"></i>追加
+                      </button>
                     </div>
-                  )}
+                  </section>
 
                   {/* 保存 / リセット */}
                   {returnToList && !homeChoice && (
@@ -2045,7 +2581,7 @@
                       照合から開いています。保存すると一覧に戻ります（↺ で取りやめて戻る）
                     </p>
                   )}
-                  <div className="flex gap-2 pt-1">
+                  <div className={'flex gap-2 pt-1' + (split ? ' sticky bottom-0 z-20 bg-white pb-2' : '')}>
                     <button onClick={saveEntry} disabled={!!split?.error || !!homeUnfinished}
                       className="flex-1 bg-blue-500 hover:bg-blue-600 active:bg-blue-700 disabled:opacity-40 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-blue-200">
                       <i className="fa-solid fa-floppy-disk mr-2"></i>
@@ -2315,135 +2851,20 @@
                     対象月 <span className="font-normal normal-case text-slate-400">（前月26日〜当月25日締め）</span>
                   </h2>
                   <MonthSelect value={deliverableMonth} onChange={setDeliverableMonth}
-                    months={[...entries.map(e => toReportMonth(e.date)), ...deliverables.map(d => d.month).filter(Boolean)]} />
+                    months={[...entries.map(e => toReportMonth(e.date)), ...deliverables.map(d => d.month).filter(Boolean), ...photos.items.map(p => p.month)]} />
+                </div>
+
+                {Photos ? <PhotoQueue key={deliverableMonth} photos={photos} month={deliverableMonth} onMonth={setDeliverableMonth} /> :
+                  <p className="p-3 bg-amber-50 text-amber-900 rounded-xl text-sm">写真機能を読み込めませんでした。日報を保存してからアプリを開き直してください。</p>}
+
+                <div className="bg-white rounded-2xl shadow-sm p-4 space-y-3">
                   <button onClick={sendMonthlySummary}
                     className="w-full bg-teal-500 hover:bg-teal-600 active:bg-teal-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-teal-100 flex items-center justify-center gap-2">
                     <i className="fa-solid fa-paper-plane"></i>月次報告をChatworkへ送信
                   </button>
                   <p className="text-xs text-slate-400">
                     <i className="fa-solid fa-circle-info mr-1"></i>
-                    出勤日数・実働時間・作業内容・成果物リストをまとめて送信します。
-                  </p>
-                </div>
-
-                {/* 画像送信 */}
-                <div className="bg-white rounded-2xl shadow-sm p-4 space-y-3">
-                  <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-widest flex items-center gap-1.5">
-                    <i className="fa-solid fa-image text-purple-400"></i>
-                    画像をChatworkへ送信
-                  </h2>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-500 mb-1.5">
-                      画像を追加 <span className="font-normal text-slate-400">（繰り返し追加できます）</span>
-                    </label>
-                    <div
-                      onDragEnter={handleDragEnter}
-                      onDragOver={handleDragOver}
-                      onDragLeave={handleDragLeave}
-                      onDrop={handleDrop}
-                      className={`rounded-xl border-2 border-dashed px-4 py-4 transition-colors ${
-                        isDragOver ? 'border-purple-400 bg-purple-50' : 'border-slate-200 bg-slate-50'
-                      }`}>
-                      <div className="text-center pointer-events-none mb-3">
-                        <i className={`fa-solid fa-cloud-arrow-up text-2xl block mb-1.5 ${
-                          isDragOver ? 'text-purple-500' : 'text-slate-300'
-                        }`}></i>
-                        <p className={`text-xs font-semibold ${isDragOver ? 'text-purple-600' : 'text-slate-500'}`}>
-                          {isDragOver ? 'ここにドロップ' : 'ここに画像をドラッグ＆ドロップ'}
-                        </p>
-                        <p className="text-[10px] text-slate-400 mt-0.5">または下から選択</p>
-                      </div>
-                      <input ref={imageRef} type="file" accept="image/*"
-                        onChange={e => addImageFile(e.target.files)}
-                        className="w-full border border-slate-200 bg-white rounded-xl px-3 py-2.5 text-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-purple-300 transition-colors" />
-                    </div>
-                  </div>
-
-                  {imageItems.length > 0 && (() => {
-                    const sentCount = imageItems.filter(it => sentImageKeys.includes(it.key)).length;
-                    return (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between px-1">
-                          <span className="text-xs font-semibold text-slate-500">
-                            {imageItems.length}件を送信予定
-                          </span>
-                          <button type="button" onClick={clearImageFiles}
-                            className="text-xs text-slate-400 hover:text-red-500 font-semibold transition-colors">
-                            すべて解除
-                          </button>
-                        </div>
-
-                        {sentCount > 0 && (
-                          <div className="bg-amber-50 rounded-lg px-3 py-2 text-xs text-amber-700 flex items-center justify-between gap-2">
-                            <span className="flex items-center gap-1.5 min-w-0">
-                              <i className="fa-solid fa-triangle-exclamation shrink-0"></i>
-                              過去に送信済みの画像が {sentCount} 件あります
-                            </span>
-                            <button type="button" onClick={dropSentImageFiles}
-                              className="shrink-0 bg-amber-500 hover:bg-amber-600 text-white font-semibold px-2.5 py-1 rounded-lg transition-colors">
-                              除外する
-                            </button>
-                          </div>
-                        )}
-
-                        <div className="border border-slate-200 bg-slate-50 rounded-xl divide-y divide-slate-200">
-                          {imageItems.map((it, i) => {
-                            const isSent = sentImageKeys.includes(it.key);
-                            return (
-                              <div key={it.key} className="flex items-center gap-2.5 px-3 py-2.5">
-                                <span className="text-xs text-slate-400 tabular-nums w-4 shrink-0">{i + 1}</span>
-                                <img src={it.url} alt={it.file.name}
-                                  className="w-14 h-14 object-cover rounded-lg border border-slate-200 bg-white shrink-0" />
-                                <div className="flex-1 min-w-0">
-                                  <div className="text-xs text-slate-700 truncate">{it.file.name}</div>
-                                  <div className="flex items-center gap-1.5 mt-1">
-                                    <span className="text-[10px] text-slate-400 tabular-nums">{formatBytes(it.file.size)}</span>
-                                    {isSent && (
-                                      <span className="text-[10px] font-semibold bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-full">
-                                        送信済み
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                                <button type="button" onClick={() => removeImageFile(it.key)}
-                                  className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-300 hover:text-red-400 hover:bg-red-50 transition-colors shrink-0">
-                                  <i className="fa-solid fa-xmark text-sm"></i>
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-500 mb-1.5">コメント（任意）</label>
-                    <input type="text" value={imageCaption}
-                      onChange={e => setImageCaption(e.target.value)}
-                      placeholder="画像の説明..."
-                      className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-300 focus:bg-white transition-colors" />
-                  </div>
-                  <button onClick={sendImages} disabled={!!sendingImages}
-                    className={`w-full text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-purple-100 flex items-center justify-center gap-2 ${
-                      sendingImages
-                        ? 'bg-purple-300 cursor-not-allowed'
-                        : 'bg-purple-500 hover:bg-purple-600 active:bg-purple-700'
-                    }`}>
-                    {sendingImages ? (
-                      <>
-                        <i className="fa-solid fa-spinner fa-spin"></i>
-                        送信中 {sendingImages.done}/{sendingImages.total}
-                      </>
-                    ) : (
-                      <>
-                        <i className="fa-solid fa-upload"></i>
-                        {imageItems.length > 1 ? `画像 ${imageItems.length} 件をまとめて送信` : '画像を送信'}
-                      </>
-                    )}
-                  </button>
-                  <p className="text-xs text-slate-400">
-                    <i className="fa-solid fa-circle-info mr-1"></i>
-                    追加した順に一括送信します。コメントは1件目に付き、各画像に (n/件数) が入ります。
+                    出勤日数・実働時間・作業内容と登録した成果物の一覧を送ります。写真は別に送信します。
                   </p>
                 </div>
 
@@ -2499,7 +2920,7 @@
                     if (list.length === 0) return (
                       <div className="text-center py-10 text-slate-400">
                         <i className="fa-regular fa-folder-open text-4xl mb-3 block"></i>
-                        <p className="font-semibold text-sm">この月の成果物がありません</p>
+                        <p className="font-semibold text-sm">この月の写真以外の成果物はありません</p>
                         <p className="text-xs mt-1">上のフォームから登録してください</p>
                       </div>
                     );
@@ -2582,7 +3003,7 @@
                     バックアップ（端末の引っ越し）
                   </h2>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    記録・作業内容・成果物・送信済み画像の履歴をファイルに書き出し、別の端末やURLで取り込みます。
+                    記録・作業内容・成果物・送信履歴をファイルに書き出せます。登録した写真の本体とサムネイルは含まれません。
                     <span className="font-semibold text-slate-600">取り込みは追加のみで、既にあるものは変更しません。</span>
                   </p>
                   <label className="flex items-start gap-2 bg-slate-50 rounded-xl px-3 py-2.5 cursor-pointer">
@@ -2691,7 +3112,7 @@
                     裁量労働制向け勤務・活動記録アプリ。<br />
                     週30時間（1日7.5時間）のみなし労働制で働く短時間正社員向けの勤怠管理ツールです。<br /><br />
                     記録データはブラウザの <code className="bg-slate-100 px-1 rounded">localStorage</code> に保存されます。
-                    バックアップはGASのスプレッドシートで管理されます。
+                    勤務記録は設定したスプレッドシートと同期します。写真はこのブラウザだけに保存します。サイトデータを消すと失われるため、元の写真は残してください。
                   </p>
                 </div>
               </div>

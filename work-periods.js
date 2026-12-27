@@ -64,9 +64,12 @@
     if (last > limits.to) return { error: '翌日の勤務と重なっています' };
     if (last - first >= 1440) return { error: '始業から24時間以上の勤務は日付を分けてください' };
     const actualMins = officeMins + remoteMins;
+    // 休憩だけの時間帯を加えても、働いた場所は変えない。
+    const location = officeMins && remoteMins ? '混在' : officeMins ? OFFICE : remoteMins ? REMOTE :
+      sorted.some(p => p.location !== sorted[0].location) ? '混在' : sorted[0].location;
     return {
       periods: sorted, startTime: hhmm(first), endTime: hhmm(last % 1440), breakTime: hhmm(breaks),
-      location: sorted.some(p => p.location !== sorted[0].location) ? '混在' : sorted[0].location,
+      location,
       actualMins, officeMins, remoteMins, gapMins: last - first - breaks - actualMins
     };
   }
@@ -114,7 +117,10 @@
     }
     const summary = summarize(periods);
     // シートで直接変更された日計と矛盾する場合は、元の備考も日計も勝手に変えない。
-    if (summary.error || ['location', 'startTime', 'endTime', 'breakTime', 'actualMins'].some(k => summary[k] !== row[k])) return row;
+    if (summary.error || ['startTime', 'endTime', 'breakTime', 'actualMins'].some(k => summary[k] !== row[k])) return row;
+    // 旧版は片方の実働が0分でも2種類の時間帯があれば混在としていた。
+    const oldMixed = row.location === '混在' && periods.some(p => p.location !== periods[0].location);
+    if (summary.location !== row.location && !oldMixed) return row;
     return { ...row, notes: lines.slice(0, -1).join('\n'), periods: summary.periods };
   }
 

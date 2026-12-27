@@ -146,3 +146,31 @@ test('時間帯の順番が変わっても実働と日計が変わらない。�
     }
   }
 });
+
+test('同じ日の時間を追加・削除すると出社のみ、リモートのみ、混在が切り替わり、保存後もそのまま', () => {
+  for (const [periods, expected] of [
+    [[office], '出社'], [[morning], 'リモート'], [[evening, morning], 'リモート'],
+    [[office, morning], '混在'], [[evening, office, morning], '混在'],
+    [[{ ...morning, location: '出社' }, office], '出社'],
+  ]) {
+    const summary = W.summarize(periods);
+    assert.equal(summary.location, expected);
+    const restored = W.fromSheet(W.toSheet({ ...day, ...summary }));
+    assert.equal(restored.location, expected);
+    assert.deepEqual(restored.periods, summary.periods);
+  }
+});
+
+test('片方が休憩だけなら実際に働いた場所を使い、旧版の「混在」も内訳を失わずに読み戻せる', () => {
+  for (const [periods, location] of [
+    [[office, { ...evening, breakTime: '02:00' }], '出社'],
+    [[{ ...office, breakTime: '08:00' }, evening], 'リモート'],
+  ]) {
+    const summary = W.summarize(periods);
+    assert.equal(summary.location, location);
+    const row = W.toSheet({ ...day, ...summary });
+    assert.deepEqual(W.fromSheet(row).periods, periods);
+    assert.deepEqual(W.fromSheet({ ...row, location: '混在' }).periods, periods);
+    assert.equal(W.fromSheet({ ...row, location: '混在', actualMins: 1 }).periods, undefined);
+  }
+});
