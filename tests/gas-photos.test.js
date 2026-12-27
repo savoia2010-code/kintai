@@ -314,6 +314,26 @@ const sampleBytes = Buffer.from('%PDF-1.3\n%\xff\x00\xd3\n%%EOF\n', 'latin1');
 const sampleFile = new File([sampleBytes], sample.fileName, { type: 'application/pdf' });
 const reviewed = (gas, pdf = true) => Monthly.payload(sample, gas.post(reviewRequest).reviewId, pdf, sampleFile);
 
+test('月次報告と写真を同じ通常用チャットに切り替えると古い確認は無効になり、打刻の宛先は変わらない', async () => {
+  const gas = app({ props: { ...monthly, CHATWORK_PHOTO_TEST_ROOM_ID: '789' } });
+  const previous = await reviewed(gas);
+  for (const kind of ['MONTHLY', 'PHOTO']) {
+    delete gas.settings[`CHATWORK_${kind}_TEST_ROOM_ID`];
+    gas.settings[`CHATWORK_${kind}_ROOM_ID`] = '654';
+  }
+  assert.equal(gas.post(previous).code, 'expired');
+  const destination = gas.post(reviewRequest);
+  assert.equal(destination.trial, false);
+  assert.equal(gas.post({ action: 'photoStatus' }).configured, true);
+  assert.deepEqual(gas.calls.map(c => c.options.method), ['get']);
+  const data = await Monthly.payload(sample, destination.reviewId, true, sampleFile);
+  assert.equal(gas.post(data).uploaded, true);
+  assert.equal(gas.send().uploaded, true);
+  gas.punchMessage('開始');
+  assert.deepEqual(gas.calls.map(c => c.url.split('/rooms/')[1]),
+    ['789/members', '654/files', '654/files', '123/messages']);
+});
+
 test('確認時は本文・添付を送らず、確定時に確認したPDFと成果物を月次用チャットへ1投稿', async () => {
   const gas = app({ props: monthly });
   const destination = gas.post(reviewRequest);
