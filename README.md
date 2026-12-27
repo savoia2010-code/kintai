@@ -40,13 +40,24 @@
    |---|---|
    | `SPREADSHEET_ID` | 記録先スプレッドシートの ID |
    | `WORKER_NAME` | シート名に使う名前（`{WORKER_NAME}/{YY}/{MM}`） |
-   | `CHATWORK_TOKEN` | Chatwork API トークン |
-   | `CHATWORK_ROOM_ID` | 送信先ルーム ID |
+   | `CHATWORK_TOKEN` | 打刻や月報を投稿するときに使う Chatwork API トークン |
+   | `CHATWORK_ROOM_ID` | 打刻や月報の送信先ルーム ID |
    | `ACCESS_KEY` | アプリからの読み書きに必要な合言葉 |
 
 3. デプロイ URL と `ACCESS_KEY` を、アプリの設定タブに入力
 
 `ACCESS_KEY` が一致しないリクエストは、読み取り（`doGet`）・書き込み（`doPost`）ともに拒否されます。
+
+### 写真を直接送る場合
+
+写真の送信先を分けるには、Apps Script の「プロジェクトの設定」→「スクリプト プロパティ」で次の2項目を保存します。アプリにはトークンを入力しません。
+
+1. `CHATWORK_PHOTO_TOKEN` に [Chatwork のサービス連携で確認した API トークン](https://help.chatwork.com/hc/ja/articles/115000172402) を設定します。既存の連携がある場合は「再発行」を避けてください。
+2. 試すときは `CHATWORK_PHOTO_TEST_ROOM_ID` に本人だけのチャットの数字の ID を設定します。エディタで `checkPhotoTestRoom` を実行し、ログに `ready` と出れば、接続と参加者が1人であることを確認できています。この操作では投稿しません。送信確認を開いたときと各写真の送信直前にも参加人数を確認します。
+
+`unauthorized` は認証失敗、`forbidden` はアクセス不可です。[Chatwork のメンバー取得仕様](https://developer.chatwork.com/reference/get-rooms-room_id-members)を確認してください。設定の変更だけならデプロイの更新は不要です。アプリでは「成果物」からもう一度送信確認を開きます。
+
+通常の写真送信先に切り替える場合は、本人が宛先を確認してから試験用の項目を `CHATWORK_PHOTO_ROOM_ID` に置き換えます。通常用では参加人数の制限が外れます。両方ある場合や専用設定が不完全な場合は送信を止めます。写真専用の3項目がすべて存在しない場合のみ、従来どおり打刻・月報用の設定を使います。
 
 ## ローカルで動かす
 

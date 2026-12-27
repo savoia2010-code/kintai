@@ -4,16 +4,20 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
+const photos = require('../photos.js');
 const code = readFileSync(join(__dirname, '..', 'gas', 'コード.js'), 'utf8');
 const photo = { action: 'uploadFile', key: 'mock', fileName: 'sample.jpg', mimeType: 'image/jpeg',
   base64Data: 'AQID', message: '架空の画像' };
 
-function app({ missing, result = 200, oversized = false } = {}) {
+const trial = { CHATWORK_PHOTO_TOKEN: 'mockPhoto', CHATWORK_PHOTO_TEST_ROOM_ID: '456' };
+
+function app({ missing, result = 200, oversized = false, props = {}, members = () => [{}] } = {}) {
   const calls = [], logs = [];
+  const settings = { ACCESS_KEY: 'mock', CHATWORK_TOKEN: 'mock', CHATWORK_ROOM_ID: '123', ...props };
   const sandbox = vm.createContext({
-    console: { error: e => logs.push(e), warn: e => logs.push(e) },
+    console: { log: e => logs.push(e), error: e => logs.push(e), warn: e => logs.push(e) },
     PropertiesService: { getScriptProperties: () => ({
-      getProperty: name => name === missing ? '  ' : name === 'CHATWORK_ROOM_ID' ? '123' : 'mock',
+      getProperty: name => name === missing ? '  ' : settings[name] ?? null,
     }) },
     Utilities: {
       base64Decode: s => oversized ? { length: 5000001 } : Buffer.from(s, 'base64'),
@@ -26,15 +30,100 @@ function app({ missing, result = 200, oversized = false } = {}) {
     UrlFetchApp: { fetch(url, options) {
       calls.push({ url, options });
       if (result === 'timeout') throw new Error('private detail');
+      if (url.endsWith('/members')) {
+        return { getResponseCode: () => result, getContentText: () => JSON.stringify(members()) };
+      }
       return { getResponseCode: () => result, getContentText: () => 'private detail' };
     } },
   });
   vm.runInContext(code, sandbox);
   return {
-    calls, logs,
+    calls, logs, check: () => sandbox.checkPhotoTestRoom(),
     send: patch => sandbox.doPost({ postData: { contents: JSON.stringify({ ...photo, ...patch }) } }),
   };
 }
+
+test('写真専用の設定が途中・不正・送信先が二重なら、文字通知の宛先にも送らない', () => {
+  for (const props of [
+    { CHATWORK_PHOTO_TOKEN: '' }, { CHATWORK_PHOTO_TOKEN: 'mockPhoto' },
+    { CHATWORK_PHOTO_ROOM_ID: '456' }, { ...trial, CHATWORK_PHOTO_TOKEN: ' ' },
+    { ...trial, CHATWORK_PHOTO_TEST_ROOM_ID: '0' }, { ...trial, CHATWORK_PHOTO_TEST_ROOM_ID: '456/other' },
+    { ...trial, CHATWORK_PHOTO_ROOM_ID: '789' }, { ...trial, CHATWORK_PHOTO_ROOM_ID: '' },
+  ]) {
+    const gas = app({ props });
+    assert.equal(gas.send({ action: 'photoStatus' }).configured, false);
+    assert.equal(gas.send().code, 'notConfigured');
+    assert.equal(gas.calls.length, 0);
+  }
+});
+
+test('写真専用の通常送信先と文字通知を独立させ、アプリ側の宛先指定は無視する', () => {
+  const gas = app({ props: { CHATWORK_PHOTO_TOKEN: 'mockPhoto', CHATWORK_PHOTO_ROOM_ID: '789' } });
+  gas.check();
+  assert.deepEqual(gas.logs, ['写真テスト接続 notTrial']);
+  assert.equal(gas.send({ action: 'photoStatus' }).configured, true);
+  assert.equal(gas.send({ roomId: '123' }).uploaded, true);
+  assert.equal(gas.send({ action: 'notify' }).status, 'ok');
+  assert.equal(gas.calls.length, 2);
+  assert.match(gas.calls[0].url, /\/789\/files$/);
+  assert.equal(gas.calls[0].options.headers['X-ChatWorkToken'], 'mockPhoto');
+  assert.match(gas.calls[1].url, /\/123\/messages$/);
+  assert.equal(gas.calls[1].options.headers['X-ChatWorkToken'], 'mock');
+});
+
+test('テスト時は接続と1人だけの部屋を確認できなければ、投稿前に停止する', () => {
+  for (const [result, members, status] of [
+    [200, [], 'notSingleMember'], [200, [{}, {}], 'notSingleMember'], [200, null, 'notSingleMember'],
+    [200, [null], 'unavailable'], [200, ['private detail'], 'unavailable'],
+    [200, undefined, 'unavailable'], [401, [], 'unauthorized'], [403, [], 'forbidden'],
+    [429, [], 'rateLimited'], [302, [], 'unavailable'], ['timeout', [], 'unavailable'],
+  ]) {
+    const gas = app({ props: trial, result, members: () => members });
+    assert.equal(gas.send({ key: '' }).status, 'error');
+    assert.equal(gas.send({ base64Data: '' }).code, 'invalidFile');
+    assert.equal(gas.calls.length, 0);
+    gas.check();
+    const response = gas.send({ action: 'photoStatus' });
+    assert.equal(response.status, 'error');
+    assert.equal(response.configured, undefined);
+    assert.doesNotMatch(JSON.stringify(response), /private detail|mockPhoto|456/);
+    assert.equal(gas.send().code, result === 429 ? 'rateLimited' : 'rejected');
+    assert.deepEqual(gas.logs, ['写真テスト接続 ' + status]);
+    assert.equal(gas.calls.length, 3);
+    for (const { url, options } of gas.calls) {
+      assert.match(url, /\/456\/members$/);
+      assert.equal(options.method, 'get');
+      assert.equal(options.followRedirects, false);
+      assert.equal(options.payload, undefined);
+    }
+  }
+});
+
+test('アプリからテスト用に2枚を一括送信し、途中で参加者が増えた場合は2枚目を未送信に戻す', async () => {
+  for (const joined of [false, true]) {
+    let count = 0;
+    const gas = app({ props: trial, members: () => joined && ++count >= 3 ? [{}, {}] : [{}] });
+    assert.deepEqual(gas.send({ action: 'photoStatus' }), { status: 'ok', configured: true });
+    const month = '2026-12';
+    const items = ['aaaaaaaa', 'bbbbbbbb'].map(id => ({
+      id, code: id, status: 'pending', month, size: 3, mime: 'image/jpeg',
+    }));
+    const batch = photos.sendBatch({ items, month, caption: 'サンプル', interval: 0, onSent() {},
+      db: { bytes: () => Uint8Array.of(1, 2, 3), change: (item, patch) => Object.assign(item, patch) },
+      post: async data => {
+        const response = gas.send({ ...data, roomId: '123' });
+        if (!response.uploaded) throw Object.assign(new Error(), { rejected: true, code: response.code });
+      } });
+    if (joined) await assert.rejects(batch, /送信に失敗/);
+    else await batch;
+    assert.deepEqual(items.map(p => p.status), ['sent', joined ? 'pending' : 'sent']);
+    const expected = ['members', 'members', 'files', 'members'];
+    if (!joined) expected.push('files');
+    assert.deepEqual(gas.calls.map(c => c.url), expected.map(p => 'https://api.chatwork.com/v2/rooms/456/' + p));
+    const messages = gas.calls.filter(c => c.options.method === 'post').map(c => c.options.payload.message);
+    assert.deepEqual(messages, joined ? ['サンプル（1/2）'] : ['サンプル（1/2）', '（2/2）']);
+  }
+});
 
 test('写真を送る前に、認証済みの端末へ設定の有無だけを返す。Chatworkへは通信しない', () => {
   const gas = app();

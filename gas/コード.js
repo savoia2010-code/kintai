@@ -1,11 +1,13 @@
 /**
  * 勤務記録アプリ - Google Apps Script
  *
- * スクリプトプロパティ設定（必須）:
+ * スクリプトプロパティ設定:
  *   SPREADSHEET_ID   : 連携するスプレッドシートのID
  *   WORKER_NAME      : シート名に使う名前（例: 山田）
- *   CHATWORK_TOKEN   : Chatwork APIトークン
- *   CHATWORK_ROOM_ID : Chatwork 送信先ルームID
+ *   CHATWORK_TOKEN / CHATWORK_ROOM_ID : 文字通知用。写真専用設定がなければ写真にも使用
+ *   CHATWORK_PHOTO_TOKEN : 写真専用。下記の送信先をどちらか1つだけ指定
+ *   CHATWORK_PHOTO_TEST_ROOM_ID : 1名だけのチャットで写真を試すとき
+ *   CHATWORK_PHOTO_ROOM_ID : 通常の写真送信先
  *   ACCESS_KEY       : アプリからの読み書きに必要な合言葉（doGet / doPost 共通）
  *   DELETED_DATES    : （自動管理・手で編集しない）アプリで削除した日付の記録。他の端末に削除を伝えるために使う
  *
@@ -40,8 +42,13 @@ function doPost(e) {
     else if (data.action === 'deleteRecord') { deleteRecord(data);                                                       }
     else if (data.action === 'notify')       { sendChatwork(data.message);                                               }
     else if (data.action === 'photoStatus') {
-      // 写真を端末から送る前に設定の有無だけを確認できる。接続情報は返さない。
-      return respond({ status: 'ok', configured: !!photoSettings_() });
+      // 写真を端末から送る前に利用可否だけを返す。接続情報は返さない。
+      const settings = photoSettings_();
+      if (settings) {
+        const failure = photoRoomError_(settings);
+        if (failure) return respond(failure);
+      }
+      return respond({ status: 'ok', configured: !!settings });
     } else if (data.action === 'uploadFile') {
       return respond(uploadFileToChatwork(data.base64Data, data.fileName, data.mimeType, data.message));
     } else if (data.action === 'punch')      { result = punch(data);                                                     }
@@ -109,10 +116,53 @@ function sendChatwork(message) {
 // ============================================================
 
 function photoSettings_() {
-  const props  = PropertiesService.getScriptProperties();
-  const token  = (props.getProperty('CHATWORK_TOKEN') || '').trim();
-  const roomId = (props.getProperty('CHATWORK_ROOM_ID') || '').trim();
-  return token && roomId ? { token, roomId } : null;
+  const props = PropertiesService.getScriptProperties();
+  const photoToken = props.getProperty('CHATWORK_PHOTO_TOKEN');
+  const trial = props.getProperty('CHATWORK_PHOTO_TEST_ROOM_ID');
+  const normal = props.getProperty('CHATWORK_PHOTO_ROOM_ID');
+  // 専用設定が途中でも旧送信先には戻さない。試験用と通常用が両方ある場合も停止。
+  const dedicated = photoToken != null || trial != null || normal != null;
+  if (trial != null && normal != null) return null;
+  const token = ((dedicated ? photoToken : props.getProperty('CHATWORK_TOKEN')) || '').trim();
+  const roomId = ((dedicated ? trial ?? normal : props.getProperty('CHATWORK_ROOM_ID')) || '').trim();
+  return token && /^[1-9]\d*$/.test(roomId) ? { token, roomId, trial: trial != null } : null;
+}
+
+function photoRoomStatus_(settings) {
+  if (!settings) return 'notConfigured';
+  if (!settings.trial) return 'ready';
+  try {
+    const response = UrlFetchApp.fetch(`https://api.chatwork.com/v2/rooms/${settings.roomId}/members`, {
+      method: 'get',
+      headers: { 'X-ChatWorkToken': settings.token },
+      muteHttpExceptions: true,
+      followRedirects: false,
+    });
+    const code = response.getResponseCode();
+    if (code === 429) return 'rateLimited';
+    if (code === 401) return 'unauthorized';
+    if (code === 403) return 'forbidden';
+    if (code !== 200) return 'unavailable';
+    const members = JSON.parse(response.getContentText());
+    if (!Array.isArray(members) || members.length !== 1) return 'notSingleMember';
+    const member = members[0];
+    return member && typeof member === 'object' && !Array.isArray(member) ? 'ready' : 'unavailable';
+  } catch (err) {
+    return 'unavailable';
+  }
+}
+
+function photoRoomError_(settings) {
+  const status = photoRoomStatus_(settings);
+  if (status === 'ready') return null;
+  return { status: 'error', code: status === 'rateLimited' ? 'rateLimited' : 'rejected',
+    message: '写真テスト用のチャットを確認できないため送信を中止しました' };
+}
+
+// エディタからの接続確認専用。投稿せず、設定値・応答本文は出力しない。
+function checkPhotoTestRoom() {
+  const settings = photoSettings_();
+  console.log('写真テスト接続 ' + (settings && !settings.trial ? 'notTrial' : photoRoomStatus_(settings)));
 }
 
 function uploadFileToChatwork(base64Data, fileName, mimeType, message) {
@@ -131,6 +181,10 @@ function uploadFileToChatwork(base64Data, fileName, mimeType, message) {
   } catch (err) {
     return { status: 'error', code: 'invalidFile', message: 'ファイルを読み込めません。上限は5MBです' };
   }
+
+  // 最初の確認後や連続送信中に参加者が増えた場合も、次の写真を送らない。
+  const failure = photoRoomError_(settings);
+  if (failure) return failure;
 
   // HTTP 200 のときだけ受け付け済みとする。APIの応答本文や例外には接続先などが
   // 含まれ得るため、画面やログには出さない。成否不明のときは再投稿の前に確認する。
