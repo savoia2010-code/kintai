@@ -10,7 +10,7 @@
  *   DELETED_DATES    : （自動管理・手で編集しない）アプリで削除した日付の記録。他の端末に削除を伝えるために使う
  *
  * 受け付けるアクション:
- *   doPost: saveRecord / deleteRecord / notify / uploadFile / punch（打刻ログへ追記）
+ *   doPost: saveRecord / deleteRecord / notify / photoStatus / uploadFile / punch（打刻ログへ追記）
  *   doGet : getRecords / getPunches（打刻ログの取得）
  *
  * シート命名規則: {WORKER_NAME}/{YY}/{MM}
@@ -39,11 +39,15 @@ function doPost(e) {
     if      (data.action === 'saveRecord')   { saveRecord(data);                                                        }
     else if (data.action === 'deleteRecord') { deleteRecord(data);                                                       }
     else if (data.action === 'notify')       { sendChatwork(data.message);                                               }
-    else if (data.action === 'uploadFile')   { uploadFileToChatwork(data.base64Data, data.fileName, data.mimeType, data.message); }
-    else if (data.action === 'punch')        { result = punch(data);                                                     }
+    else if (data.action === 'photoStatus') {
+      // 写真を端末から送る前に設定の有無だけを確認できる。接続情報は返さない。
+      return respond({ status: 'ok', configured: !!photoSettings_() });
+    } else if (data.action === 'uploadFile') {
+      return respond(uploadFileToChatwork(data.base64Data, data.fileName, data.mimeType, data.message));
+    } else if (data.action === 'punch')      { result = punch(data);                                                     }
     else    { throw new Error('不明なアクション: ' + data.action); }
 
-    // 打刻のときだけ、受信日時を返す（他のアクションは { status: 'ok' } のまま）
+    // 打刻のときだけ、受信日時を返す
     if (data.action === 'punch') return respond({ status: 'ok', receivedAt: result });
     return respond({ status: 'ok' });
 
@@ -104,24 +108,50 @@ function sendChatwork(message) {
 // Chatwork ファイルアップロード
 // ============================================================
 
-function uploadFileToChatwork(base64Data, fileName, mimeType, message) {
+function photoSettings_() {
   const props  = PropertiesService.getScriptProperties();
-  const token  = props.getProperty('CHATWORK_TOKEN');
-  const roomId = props.getProperty('CHATWORK_ROOM_ID');
-  if (!token || !roomId) {
-    console.warn('Chatwork トークンまたはルームIDが未設定です');
-    return;
+  const token  = (props.getProperty('CHATWORK_TOKEN') || '').trim();
+  const roomId = (props.getProperty('CHATWORK_ROOM_ID') || '').trim();
+  return token && roomId ? { token, roomId } : null;
+}
+
+function uploadFileToChatwork(base64Data, fileName, mimeType, message) {
+  // 送信先はサーバーの設定のみ。アプリからルームIDを指定させない。
+  const settings = photoSettings_();
+  if (!settings) {
+    return { status: 'error', code: 'notConfigured', message: 'Chatworkの送信設定がありません' };
   }
-  const decoded = Utilities.base64Decode(base64Data);
-  const blob    = Utilities.newBlob(decoded, mimeType, fileName);
-  UrlFetchApp.fetch(`https://api.chatwork.com/v2/rooms/${roomId}/files`, {
-    method:  'post',
-    headers: { 'X-ChatWorkToken': token },
-    payload: {
-      file:    blob,
-      message: message || '',
-    },
-  });
+  const { token, roomId } = settings;
+  let payload;
+  try {
+    const decoded = Utilities.base64Decode(base64Data);
+    if (!decoded.length || decoded.length > 5000000) throw new Error();
+    payload = { file: Utilities.newBlob(decoded, mimeType, fileName) };
+    if (message) payload.message = message;
+  } catch (err) {
+    return { status: 'error', code: 'invalidFile', message: 'ファイルを読み込めません。上限は5MBです' };
+  }
+
+  // HTTP 200 のときだけ受け付け済みとする。APIの応答本文や例外には接続先などが
+  // 含まれ得るため、画面やログには出さない。成否不明のときは再投稿の前に確認する。
+  try {
+    const response = UrlFetchApp.fetch(`https://api.chatwork.com/v2/rooms/${roomId}/files`, {
+      method: 'post',
+      headers: { 'X-ChatWorkToken': token },
+      payload,
+      muteHttpExceptions: true,
+      followRedirects: false,
+    });
+    const code = response.getResponseCode();
+    if (code === 200) return { status: 'ok', uploaded: true };
+    if (code === 429) return { status: 'error', code: 'rateLimited', message: 'しばらく待ってから送信してください' };
+    if (code >= 400 && code < 500 && code !== 408) {
+      return { status: 'error', code: 'rejected', message: 'Chatworkがファイルを受け付けませんでした' };
+    }
+  } catch (err) {
+    // 通信断の場合も、Chatworkで受け付けられている可能性がある。
+  }
+  return { status: 'unknown', message: 'Chatworkで写真の有無を確認してください' };
 }
 
 // ============================================================
