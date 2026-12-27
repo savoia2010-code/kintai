@@ -57,6 +57,10 @@
       return { date: date, time: time, entry: null, isNew: false,
                skipped: existing.category + 'の記録があるため反映しませんでした' };
     }
+    if (existing && existing.periods && existing.periods.length) {
+      return { date: date, time: time, entry: null, isNew: false,
+               skipped: '勤務の内訳は変更していません。一覧から時間を追加できます' };
+    }
 
     var notes = tasks.length > 0 ? tasks.join(', ') : null;
     var entry;
@@ -143,13 +147,14 @@
       if (E && E !== entry.endTime) sug.endTime = E;
       if (Object.keys(sug).length === 0) { row.status = 'ok'; row.message = '打刻と一致'; return row; }
       row.status = 'diff';
-      row.suggestion = sug;
+      if (entry.periods && entry.periods.length) row.message += '・勤務の内訳を確認';
+      else row.suggestion = sug;
       return row;
     }).filter(Boolean);
   }
 
   function isOfficeDay(entry) {
-    if (isTimeOff(entry.category)) return false;
+    if (isTimeOff(entry.category) || (entry.periods && entry.periods.length)) return false;
     return entry.location ? entry.location === '出社' : entry.isRemote === false; // 旧形式にも対応
   }
 

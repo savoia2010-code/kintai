@@ -19,9 +19,10 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
 
   <!-- タイムライン照合のロジック（ブラウザ内だけで処理） -->
-  <script src="timeline.js?v=2"></script>
+  <script src="timeline.js?v=3"></script>
+  <script src="work-periods.js?v=1"></script>
   <!-- 打刻（開始・終了報告の自動保存と、打刻との照合） -->
-  <script src="punch.js?v=3"></script>
+  <script src="punch.js?v=4"></script>
 
   <!-- Font Awesome 6 -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
@@ -60,7 +61,8 @@
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect, useRef, useCallback } = React;
+    const { useState, useEffect, useRef, useCallback, useMemo } = React;
+    const Work = window.KintaiWork;
 
     /* ============================================================
        Constants
@@ -161,9 +163,9 @@
       return d >= 26 ? shiftMonth(`${y}-${pad(m)}`, 1) : `${y}-${pad(m)}`;
     }
 
-    function formatReportMonth(ym) {
+    function monthTitle(ym) {
       const [y, m] = ym.split('-');
-      return `${y}年${parseInt(m)}月度 ${formatPeriodLabel(ym)}`;
+      return `${y}年${parseInt(m)}月度`;
     }
 
     /** 同じミリ秒に取り込んだ行と、自動作成した行のIDを重複させない */
@@ -176,7 +178,7 @@
      * deleted: 他の端末で削除された日付。スプレッドシートに記録が無い場合だけ、この端末からも消す
      */
     function mergeRemote(local, remote, pending, deleted = []) {
-      const remoteByDate = new Map(remote.filter(r => r.date && !pending[r.date]).map(r => [r.date, r]));
+      const remoteByDate = new Map(remote.filter(r => r.date && !pending[r.date]).map(r => [r.date, Work.fromSheet(r)]));
       const remoteDates  = new Set(remote.map(r => r.date));
       const deletedSet   = new Set(deleted.filter(d => !pending[d] && !remoteDates.has(d)));
       const kept         = local.filter(e => !deletedSet.has(e.date));
@@ -186,10 +188,11 @@
         const r = remoteByDate.get(e.date);
         if (!r) return e;
         remoteByDate.delete(e.date);
-        const same = SYNC_FIELDS.every(k => String(e[k] ?? '') === String(r[k] ?? ''));
+        const same = SYNC_FIELDS.every(k => String(e[k] ?? '') === String(r[k] ?? '')) &&
+          JSON.stringify(e.periods || []) === JSON.stringify(r.periods || []);
         if (same) return e;
         updated++;
-        return { ...e, ...r, id: e.id };
+        return { ...e, ...r, periods: r.periods, id: e.id };
       });
       const now   = nextEntryId(kept);
       const added = [...remoteByDate.values()].map((r, i) => ({ ...r, id: now + i }));
@@ -213,12 +216,19 @@
           <button type="button" onClick={() => onChange(shiftMonth(value, -1))} className={btn} aria-label="前の月度">
             <i className="fa-solid fa-chevron-left"></i>
           </button>
-          <select value={value} onChange={e => onChange(e.target.value)}
-            className="flex-1 min-w-0 border border-slate-200 bg-slate-50 rounded-xl px-2 py-2.5 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 focus:bg-white transition-colors">
-            {list.map(m => (
-              <option key={m} value={m}>{formatReportMonth(m)}{m === current ? ' ★' : ''}</option>
-            ))}
-          </select>
+          <div className="flex-1 min-w-0 relative rounded-xl border border-slate-200 bg-slate-50 focus-within:ring-2 focus-within:ring-blue-300">
+            <div aria-hidden="true" className="flex flex-wrap justify-center items-center gap-x-2 pl-2 pr-6 py-2.5 text-sm font-semibold text-slate-800">
+              <span>{monthTitle(value)}{value === current && ' ★'}</span>
+              <span className="text-xs text-slate-500 tabular-nums">{formatPeriodLabel(value)}</span>
+              <i className="fa-solid fa-chevron-down absolute right-2 text-xs text-slate-500"></i>
+            </div>
+            <select value={value} aria-label="対象月度" onChange={e => onChange(e.target.value)}
+              className="absolute inset-0 w-full h-full cursor-pointer opacity-0">
+              {list.map(m => (
+                <option key={m} value={m}>{monthTitle(m)} {formatPeriodLabel(m)}{m === current ? ' ★' : ''}</option>
+              ))}
+            </select>
+          </div>
           <button type="button" onClick={() => onChange(shiftMonth(value, 1))} className={btn} aria-label="次の月度">
             <i className="fa-solid fa-chevron-right"></i>
           </button>
@@ -381,17 +391,119 @@
       );
     }
 
-    function TimelinePanel({ timeline, error, office, entries, month, onMonthChange, months,
+    const remotePeriod = ({ from, to }) => Work.period('リモート', minsToHHMM(from), minsToHHMM(to));
+
+    function HomePanel({ timeline, office, month, officeDays, entries, view, setView, onPick, previous }) {
+      const choices = useMemo(() => {
+        if (!view.open) return [];
+        const p = getReportPeriod(month);
+        return window.KintaiTimeline.findHomeCandidates(timeline.visits, office, { from: p.startDate, to: p.endDate });
+      }, [timeline, office, month, view.open]);
+      const home = choices[view.index];
+      const byDate = new Map(entries.map(e => [e.date, e]));
+      const days = (home?.days || []).filter(d => !isTimeOff(byDate.get(d.date)?.category));
+      const officeDates = days.filter(d => {
+        const entry = byDate.get(d.date);
+        return officeDays.has(d.date) || (entry && getLocation(entry) !== 'リモート');
+      });
+      const all = view.all || !officeDates.length;
+      return (
+        <div className="rounded-xl bg-teal-50 text-teal-950 text-xs">
+          <button type="button" aria-expanded={!!view.open} onClick={() => setView({ ...view, open: !view.open })}
+            className="flex items-center w-full gap-2 font-bold text-teal-800 text-sm text-left p-3">
+            <i className="fa-solid fa-house-laptop"></i>
+            自宅の滞在からリモートを追加
+            <i className={'ml-auto fa-solid ' + (view.open ? 'fa-chevron-up' : 'fa-chevron-down')}></i>
+          </button>
+          {view.open && !home && (
+            <div className="px-3 pb-3 space-y-2">
+              <p>この月度の自宅を選んでください。夜間（0〜5時）に長く滞在した日が多い順です。</p>
+              {choices.length === 0 && <p>30分単位で選べる滞在がありません。月度とファイルを確認してください。</p>}
+              {choices.map((c, i) => (
+                <button key={i} type="button" onClick={() => setView({ open: true, index: i })}
+                  className="w-full text-left rounded-xl bg-white px-3 py-2.5 border border-teal-100">
+                  <span className="font-bold">候補 {i + 1}　夜間 {c.nights}日</span>・滞在 {c.days.length}日
+                  <span className="block text-slate-500 mt-1 tabular-nums">
+                    {c.days[0].date.slice(5).replace('-', '/')}　{c.days[0].windows.map(w => w.label).join('、')}
+                  </span>
+                </button>
+              ))}
+              <p className="text-[11px]">自宅の場所と滞在履歴は保存・送信しません。</p>
+            </div>
+          )}
+          {view.open && home && (
+            <div className="px-2 pb-2 space-y-2">
+              <div className="flex items-center justify-between px-1 gap-1">
+                <span>仕事をした在宅時間をタップ</span>
+                <button className="shrink-0 underline py-1" onClick={() => setView({ open: true })}>自宅を選び直す</button>
+              </div>
+              {officeDates.length > 0 && officeDates.length !== days.length && (
+                <div className="flex rounded-lg bg-teal-100/70 p-1">
+                  {[false, true].map(v => (
+                    <button key={String(v)} className={'flex-1 py-2 rounded-md font-semibold ' + (all === v ? 'bg-white shadow-sm' : '')}
+                      aria-pressed={all === v} onClick={() => setView({ ...view, all: v })}>
+                      {v ? 'すべて ' + days.length + '日' : '出社あり ' + officeDates.length + '日'}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!days.length && <p>年休・欠勤以外の対象日がありません。</p>}
+              {(all ? days : officeDates).map(d => {
+                const entry = byDate.get(d.date);
+                const officeDay = officeDays.get(d.date);
+                const periods = Work.forDay(entry, officeDay);
+                const slots = Work.available(d.windows, periods, Work.dayLimits(d.date, byDate));
+                const legacy = entry && getLocation(entry) === '混在' && !entry.periods?.length;
+                const repeat = previous && !legacy && !periods.some(p => p.location === 'リモート') &&
+                  slots.some(s => s.from <= previous.from && previous.to <= s.to);
+                return (
+                  <div key={d.date} id={'home-' + d.date} className="scroll-mt-32 bg-white rounded-xl p-2.5 space-y-1.5">
+                    <div className="flex gap-x-2 gap-y-1 flex-wrap tabular-nums">
+                      <strong>{d.date.slice(5).replace('-', '/')}（{makeDayLabel(d.date).dn}）</strong>
+                      {legacy ? <span>混在・内訳なし</span> : periods.map((p, i) => (
+                        <span key={i} className={p.location === '出社' ? 'text-slate-600' : 'text-teal-700 font-semibold'}>
+                          {p.location}{!entry && '候補'} {p.startTime || '—'}〜{p.endTime || '—'}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-slate-500">在宅</span>
+                      {d.windows.map((w, i) => {
+                        const free = slots.some(s => s.from >= w.from && s.to <= w.to);
+                        return (
+                          <button key={i} type="button" className="rounded-lg px-2 py-2.5 text-teal-800 font-semibold bg-teal-50 border border-teal-200 tabular-nums"
+                            onClick={() => onPick(d, entry, officeDay, free ? w : null)}>
+                            {w.label} <i aria-hidden="true" className={'fa-solid ' + (free ? 'fa-plus' : 'fa-pen')}></i>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {repeat && (
+                      <button type="button" className="w-full rounded-lg bg-teal-700 text-white font-semibold py-2.5 tabular-nums"
+                        onClick={() => onPick(d, entry, officeDay, null, previous)}>
+                        前回と同じ {minsToHHMM(previous.from)}〜{minsToHHMM(previous.to)}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function TimelinePanel({ timeline, error, office, entries, month, onMonthChange, months, homeView, setHomeView, onHome, previous,
                              onPickFile, choosingOffice, setChoosingOffice, saveOffice, onApply, onEdit, punchData, gasOn }) {
       const TL = window.KintaiTimeline;
       const [hideOk, setHideOk] = useState(true);
 
       const candidates = (timeline && choosingOffice) ? TL.findOfficeCandidates(timeline.visits) : [];
-      let rows = [];
+      let rows = [], officeDays = new Map();
       if (timeline && office && !choosingOffice) {
         const p = getReportPeriod(month);
         const range = { from: p.startDate, to: p.endDate };
-        const officeDays = TL.summarizeOfficeDays(timeline.visits, office, range);
+        officeDays = TL.summarizeOfficeDays(timeline.visits, office, range);
         const resolved = entries.map(e => ({ ...e, location: isTimeOff(e.category) ? '' : getLocation(e) }));
         rows = TL.matchPeriod(resolved, officeDays, timeline.coveredDates, range);
       }
@@ -432,7 +544,7 @@
                   : r.suggestion ? (
                       <button onClick={() => onApply(r)}
                         className="bg-white/80 hover:bg-white font-semibold px-2 py-1 rounded-lg">反映</button>
-                    ) : (r.status === 'missingOffice' && r.entry) && (
+                    ) : ((r.status === 'missingOffice' || (r.status === 'diff' && r.entry?.periods?.length)) && r.entry) && (
                       <button onClick={() => onEdit(r.entry)}
                         className="bg-white/80 hover:bg-white font-semibold px-2 py-1 rounded-lg">
                         <i className="fa-solid fa-pen mr-1"></i>編集
@@ -483,11 +595,9 @@
                   <span className="block text-[10px] text-slate-400">{c.firstDate} 〜 {c.lastDate}</span>
                 </button>
               ))}
-              {office && (
-                <button onClick={() => setChoosingOffice(false)} className="text-xs text-slate-400 underline">
-                  変更しない
-                </button>
-              )}
+              <button onClick={() => setChoosingOffice(false)} className="text-xs text-slate-500 underline py-2">
+                {office ? '変更しない' : '会社を選ばずリモートを入力'}
+              </button>
             </div>
           )}
 
@@ -499,10 +609,15 @@
                   <input type="checkbox" checked={hideOk} onChange={e => setHideOk(e.target.checked)} />
                   一致した日を隠す
                 </label>
-                {timeline && office && (
-                  <button onClick={() => setChoosingOffice(true)} className="underline">会社の場所を選び直す</button>
+                {timeline && (
+                  <button onClick={() => setChoosingOffice(true)} className="underline">{office ? '会社の場所を選び直す' : '会社の場所を選ぶ'}</button>
                 )}
               </div>
+
+              {timeline && (
+                <HomePanel timeline={timeline} office={office} month={month} officeDays={officeDays} entries={entries} previous={previous}
+                  view={homeView.month === month ? homeView : {}} setView={v => setHomeView({ ...v, month })} onPick={onHome} />
+              )}
 
               <h3 className="text-[11px] font-semibold text-slate-500 pt-1">
                 <i className="fa-solid fa-stamp mr-1 text-blue-400"></i>打刻との照合{punchReady && `（一致 ${punchOk} 日）`}
@@ -531,6 +646,140 @@
               )}
             </div>
           )}
+        </div>
+      );
+    }
+
+    function HomePicker({ choice, setChoice, periods, limits, onAdd }) {
+      const slots = Work.available(choice.windows, periods, limits);
+      const { range: active, start, previous } = choice;
+      const enabled = t => start !== null && t > start
+        ? !(start === 0 && t === 1440) && slots.some(s => s.from <= start && t <= s.to)
+        : slots.some(s => s.from <= t && t < s.to);
+      const repeat = previous && active && start === null && slots.some(s =>
+        s.from >= active.from && s.to <= active.to && s.from <= previous.from && previous.to <= s.to);
+      const choose = r => setChoice({ ...choice, range: r, start: null });
+      const setStart = t => setChoice({ ...choice, start: t });
+      const pick = t => {
+        if (start === null) { setStart(t); return; }
+        if (t <= start) { setStart(t === start ? null : t); return; }
+        onAdd(remotePeriod({ from: start, to: t }));
+      };
+      return (
+        <div className="rounded-xl bg-teal-50 p-3 text-xs text-teal-950 space-y-2">
+          <div className="flex items-center gap-1.5">
+            <i className="fa-solid fa-house-laptop text-teal-700"></i>
+            <strong className="text-sm">リモート勤務</strong>
+            {active && <span className="ml-auto tabular-nums">在宅 {active.label}</span>}
+          </div>
+          {active ? (
+            <>
+              <div className="flex justify-between items-center gap-1">
+                <strong role="status" className="text-teal-800">
+                  {start === null ? '① 開始時刻を選択' : '② ' + minsToHHMM(start) + ' から何時まで？'}
+                </strong>
+                <button onClick={() => choose(null)} className="underline py-1">閉じる</button>
+              </div>
+              <div className="grid grid-cols-4 min-[370px]:grid-cols-5 gap-1 tabular-nums">
+                {Array.from({ length: 1 + (active.to - active.from) / 30 }, (_, i) => active.from + 30 * i).map(t => (
+                  <button type="button" key={t} onClick={() => pick(t)} aria-pressed={t === start}
+                    disabled={!enabled(t)}
+                    className={'rounded-lg min-h-[40px] font-semibold disabled:opacity-40 ' +
+                      (t === start ? 'bg-teal-700 text-white' : start !== null && t < start ? 'text-teal-700' : 'bg-white shadow-sm text-slate-700')}>
+                    {minsToHHMM(t)}
+                  </button>
+                ))}
+              </div>
+              {repeat && (
+                <button type="button" onClick={() => onAdd(remotePeriod(previous))}
+                  className="w-full py-2.5 bg-teal-700 text-white rounded-lg font-semibold">
+                  前回と同じ {minsToHHMM(previous.from)}〜{minsToHHMM(previous.to)} を追加
+                </button>
+              )}
+              <p className="text-[11px]">記録済みの時間を除き、30分単位で選べます。</p>
+            </>
+          ) : slots.length ? (
+            <div className="flex flex-wrap gap-1.5 items-center">
+              <span>{periods.some(p => p.location === 'リモート') ? 'さらに追加' : '時間帯を選択'}</span>
+              {slots.map(s => (
+                <button key={s.from} onClick={() => choose(s)} className="bg-white rounded-lg py-2 px-2 text-teal-800 tabular-nums font-semibold">
+                  ＋ {minsToHHMM(s.from)}〜{minsToHHMM(s.to)}
+                </button>
+              ))}
+            </div>
+          ) : <p>追加できる在宅時間はありません。</p>}
+        </div>
+      );
+    }
+
+    function PeriodEditor({ periods, choice, setChoice, limits, onChange }) {
+      const [editing, setEditing] = useState(null);
+      const change = (i, field, value) => {
+        setEditing(i);
+        onChange(periods.map((p, j) => j === i
+          ? { ...p, [field]: field === 'location' ? value : snapToHalfHour(value) } : p));
+      };
+      const append = p => { setEditing(p.startTime ? null : periods.length); onChange([...periods, p]); };
+      return (
+        <div className="space-y-2">
+          {choice && <HomePicker choice={choice} setChoice={setChoice} periods={periods} limits={limits} onAdd={append} />}
+          {periods.some(p => p.location === '混在') && (
+            <p className="text-xs text-amber-800">以前の「混在」には内訳がありません。元の時間を確認し、場所ごとに分けてください。</p>
+          )}
+          {periods.map((p, i) => {
+            const isOffice = p.location === '出社';
+            const expanded = editing === i || !p.startTime || !p.endTime || p.location === '混在';
+            return (
+              <div key={i} className="rounded-xl border border-slate-200 px-2.5 text-xs">
+                <div className="flex items-center gap-1">
+                  <button className="flex items-center flex-1 gap-2 min-w-0 text-left py-2" aria-expanded={expanded}
+                    onClick={() => setEditing(expanded ? null : i)}>
+                    <span className={'font-bold shrink-0 ' + (isOffice ? 'text-blue-700' : 'text-teal-700')}>{p.location}</span>
+                    <span className="flex-1 tabular-nums">
+                      <span className="font-semibold text-sm text-slate-700">{p.startTime || '—'}〜{p.endTime && p.endTime < p.startTime && '翌'}{p.endTime || '—'}</span>
+                      <span className="block text-slate-500">休憩 {p.breakTime || '—'}</span>
+                    </span>
+                    <i className="fa-solid fa-pen text-slate-400"></i>
+                  </button>
+                  <button type="button" aria-label={p.location + ' ' + (p.startTime || '') + 'の時間帯を外す'}
+                    onClick={() => { setEditing(null); onChange(periods.filter((_, j) => j !== i)); }}
+                    className="w-8 h-10 text-slate-500"><i className="fa-solid fa-xmark"></i></button>
+                </div>
+                {expanded && (
+                  <div className="grid grid-cols-2 gap-2 pb-3 text-slate-600">
+                    <label>場所
+                      <select value={p.location} onChange={e => change(i, 'location', e.target.value)}
+                        className="block mt-1 bg-slate-50 rounded-lg p-2 w-full">
+                        {p.location === '混在' && <option disabled>混在</option>}
+                        <option>出社</option><option>リモート</option>
+                      </select>
+                    </label>
+                    {['breakTime', 'startTime', 'endTime'].map((field, j) => (
+                      <label key={field} className="min-w-0">{['休憩', '開始', '終了'][j]}
+                        <input value={p[field]} type="time" step="1800"
+                          onChange={e => change(i, field, e.target.value)}
+                          className="mt-1 block w-full min-w-0 p-2 bg-slate-50 rounded-lg" />
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {choice?.officeDay && !periods.some(p => p.location === '出社') && (
+            <button onClick={() => append(Work.forDay(null, choice.officeDay)[0])}
+              className="rounded-lg bg-blue-50 py-2 px-3 text-blue-700 text-xs font-semibold">
+              ＋ 出社候補 {choice.officeDay.arrive}〜{choice.officeDay.leave} を追加
+            </button>
+          )}
+          <div className="flex gap-2">
+            {['出社', 'リモート'].map(loc => (
+              <button key={loc} type="button" onClick={() => append(Work.period(loc))}
+                className="flex-1 py-2 text-xs font-semibold rounded-lg text-blue-700 bg-slate-50">
+                ＋ {loc}を手入力
+              </button>
+            ))}
+          </div>
         </div>
       );
     }
@@ -590,8 +839,13 @@
       const [timeline,         setTimeline]         = useState(null);  // { visits, coveredDates, fileName } メモリ上だけ
       const [timelineError,    setTimelineError]    = useState(null);
       const [choosingOffice,   setChoosingOffice]   = useState(false);
+      const [homeView, setHomeView] = useState({});
+      const [homeChoice, setHomeChoice] = useState(null); // 選択元の在宅枠。勤務記録には入れない
       const [returnToList,     setReturnToList]     = useState(false); // 照合パネルから開いたとき、保存後に一覧へ戻る
       const timelineRef = useRef(null);
+      const returnDate = useRef(null);
+      const editSource = useRef(null);
+      const lastRemote = useRef(null); // 同じファイルを使って連続で入力する間だけ
 
       const pdfRef    = useRef(null);
       const imageRef  = useRef(null);
@@ -667,6 +921,8 @@
 
       const resetForm = () => {
         editedTimes.current.clear();
+        editSource.current = null;
+        setHomeChoice(null);
         setForm(makeDefaultForm());
         setSelectedTasks([]);
         setEditingId(null);
@@ -674,18 +930,33 @@
 
       const saveEntry = () => {
         if (!form.date) { showToast('日付を入力してください', 'error'); return; }
-
-        const actualMins = isTimeOff(form.category)
-          ? 0
-          : calcActualMins(form.startTime, form.endTime, form.breakTime);
+        if (split?.error) { showToast(split.error, 'error'); return; }
+        if (homeUnfinished) return;
+        const original = editingId && entries.find(e => e.id === editingId);
+        if (entries.some(e => e.date === form.date && e.id !== editingId)) {
+          showToast('この日付の記録は既に存在します。再度一覧から開いてください', 'error');
+          return;
+        }
+        if (editingId && (!original || ((split || original.periods?.length) && editSource.current && original !== editSource.current))) {
+          showToast('編集中に記録が変わりました。最新の記録を一覧から開き直してください', 'error');
+          return;
+        }
+        const { periods, ...fields } = form;
+        if (split) {
+          fields.startTime = split.startTime;
+          fields.endTime = split.endTime;
+          fields.breakTime = split.breakTime;
+          fields.location = split.location;
+          if (split.periods.length > 1) fields.periods = split.periods;
+        }
         const deemedMins = getDeemedMins(form.category);
-        const location   = form.category === '欠勤' ? '' : (form.location || 'リモート');
-
-        const entry = { ...form, location, notes: selectedTasks.join(', '), actualMins, deemedMins, id: editingId || nextEntryId(entries) };
+        const location = form.category === '欠勤' ? '' : (fields.location || 'リモート');
+        const notes = original && parseTasks(original.notes).join(', ') === selectedTasks.join(', ')
+          ? original.notes || '' : selectedTasks.join(', ');
+        const entry = { ...fields, location, notes, actualMins: curActualMins, deemedMins, id: editingId || nextEntryId(entries) };
 
         if (editingId) {
           // 日付を変えて更新した場合は、元の日付の行をスプレッドシートから消す
-          const original = entries.find(e => e.id === editingId);
           if (original && original.date !== entry.date) pushRecord('delete', { action: 'deleteRecord', date: original.date });
           if (original && original.date === entry.date && entry.location === '出社' && !isTimeOff(entry.category)) {
             // 備考だけの更新では、昼の外出で入った終業を確定させない
@@ -697,10 +968,6 @@
           showToast('記録を更新しました');
           setEditingId(null);
         } else {
-          if (entries.some(e => e.date === form.date)) {
-            showToast('この日付の記録は既に存在します', 'error');
-            return;
-          }
           forgetAutoTimes(entry.date);
           setEntries(prev =>
             [...prev, entry].sort((a, b) => a.date.localeCompare(b.date))
@@ -711,22 +978,48 @@
         }
         editedTimes.current.clear();
         pushRecord('save', { action: 'saveRecord', ...entry });
-        if (returnToList) backToList();
+        if (homeChoice) {
+          const added = form.periods.filter(p => p.location === 'リモート' && p.breakTime === '00:00' &&
+            !homeChoice.initial.some(old => old.location === p.location && old.startTime === p.startTime && old.endTime === p.endTime));
+          const last = added[added.length - 1];
+          if (last) {
+            const from = timeToMins(last.startTime), to = timeToMins(last.endTime) || 1440;
+            if (from < to && homeChoice.windows.some(w => w.from <= from && to <= w.to)) lastRemote.current = { from, to };
+          }
+        }
+        if (returnToList || homeChoice) backToList();
+        else if (periods) resetForm();
       };
 
       /** 照合パネルから開いた入力を終えて、一覧（照合パネル）へ戻る */
       const backToList = () => {
+        returnDate.current = homeChoice?.date;
         setReturnToList(false);
         resetForm();
         setTab('list');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        if (!returnDate.current) window.scrollTo({ top: 0, behavior: 'smooth' });
       };
 
       // 照合パネル以外へ移ったら、戻る指定は取り消す
-      useEffect(() => { if (tab !== 'input') setReturnToList(false); }, [tab]);
+      useEffect(() => {
+        if (tab !== 'input') setReturnToList(false);
+        if (tab === 'list' && returnDate.current) {
+          const row = document.getElementById('home-' + returnDate.current);
+          returnDate.current = null;
+          // 初回の保存通知にスタイルが適用されてから、固定ヘッダーの下に日付を出す。
+          const frame = requestAnimationFrame(() => {
+            if (row) row.scrollIntoView({ block: 'start' });
+            else window.scrollTo(0, 0);
+          });
+          return () => cancelAnimationFrame(frame);
+        }
+      }, [tab]);
 
+      const parseTasks = notes => (notes || '').split(',').map(s => s.trim()).filter(Boolean);
       const editEntry = (entry) => {
         editedTimes.current.clear();
+        editSource.current = entry;
+        setHomeChoice(null);
         setForm({
           date:      entry.date,
           category:  entry.category,
@@ -735,11 +1028,10 @@
           breakTime: entry.breakTime || '00:00',
           overtime:  entry.overtime  || '00:00',
           location:  getLocation(entry),
+          ...(entry.periods?.length ? { periods: Work.forDay(entry) } : {}),
         });
-        // notesをカンマ区切りでパースしてselectedTasksに復元
-        const allTasks = [...DEFAULT_TASKS, ...customTasks];
-        const parsed = (entry.notes || '').split(',').map(s => s.trim()).filter(Boolean);
-        setSelectedTasks(parsed.filter(t => allTasks.includes(t)));
+        // 他端末で登録された作業も、時間だけ編集したときに捨てない
+        setSelectedTasks(parseTasks(entry.notes));
         setEditingId(entry.id);
         setTab('input');
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -748,6 +1040,7 @@
       /* ---------- タイムライン照合（生データはメモリ上だけ。保存も送信もしない） ---------- */
       const saveOffice = (o) => {
         setOffice(o);
+        setHomeView({});
         try { o ? localStorage.setItem(OFFICE_KEY, JSON.stringify(o)) : localStorage.removeItem(OFFICE_KEY); } catch {}
       };
 
@@ -756,23 +1049,45 @@
         e.target.value = '';
         if (!file) return;
         setTimelineError(null);
+        setHomeView({});
+        setHomeChoice(null);
+        lastRemote.current = null;
         try {
           const parsed = window.KintaiTimeline.parseTimeline(JSON.parse(await file.text()));
           if (parsed.visits.length === 0) throw new Error('滞在（visit）が見つかりません。タイムラインの書き出しファイルか確認してください');
           setTimeline({ ...parsed, fileName: file.name });
-          if (!office) setChoosingOffice(true);
+          setChoosingOffice(!office);
         } catch (err) {
           setTimeline(null);
           setTimelineError(String(err.message || err));
         }
       };
 
+      const openHomeDay = (day, entry, officeDay, range, repeat) => {
+        const initial = Work.forDay(entry, officeDay);
+        const periods = repeat ? [...initial, remotePeriod(repeat)] : initial;
+        if (entry) {
+          editEntry(entry);
+          setForm(prev => ({ ...prev, periods }));
+        } else {
+          resetForm();
+          const { isSat, isHol } = makeDayLabel(day.date);
+          setForm({ ...makeDefaultForm(), date: day.date, category: isSat || isHol ? '休日出勤' : '出勤', periods });
+          setTab('input');
+          window.scrollTo(0, 0);
+        }
+        setHomeChoice({ date: day.date, windows: day.windows, range, start: null, officeDay,
+          initial, previous: lastRemote.current });
+        setReturnToList(true);
+      };
+
       const applySuggestion = (row, extra = {}) => {
         const { locations, ...fields } = row.suggestion || {};
         if (row.entry) {
-          editEntry(row.entry);
+          editEntry(entries.find(e => e.id === row.entry.id) || row.entry);
           setForm(prev => ({ ...prev, ...fields, ...extra }));
         } else {
+          resetForm();
           setForm({ ...makeDefaultForm(), date: row.date, ...fields, ...extra });
           setSelectedTasks([]);
           setEditingId(null);
@@ -854,7 +1169,7 @@
         const promise = (async () => {
           if (prior) await prior.promise.catch(() => {}); // 古い変更の失敗で次の変更を止めない
           if (pendingRef.current[date] !== token) return;
-          await gasPost(payload);
+          await gasPost(Work.toSheet(payload));
           clearPending(date, token);
         })().finally(() => {
           if (savingByDate.current.get(date)?.token === token) savingByDate.current.delete(date);
@@ -1074,8 +1389,8 @@
         if (type === 'start') {
           message = `【開始報告】\n[場所] ${loc}\n[作業内容] ${tasksStr}\n業務を開始します。`;
         } else {
-          const src = plan.entry || form;
-          const h = minsToHoursStr(workMins(src));
+          const split = before.find(e => e.date === plan.date && e.periods?.length);
+          const h = minsToHoursStr(split ? split.actualMins : workMins(plan.entry || form));
           message = `【終了報告】本日の業務を終了しました。（実働：約${h}時間 / 実施業務：${tasksStr}）`;
         }
         const clientTime = `${PU.jstDate(nowMs)}T${PU.jstTime(nowMs)}:${pad(new Date(nowMs).getSeconds())}+09:00`;
@@ -1107,6 +1422,7 @@
         pushRecord('save', { action: 'saveRecord', ...entry });
         // 送信を待つ間に別の日を開いたり入力を変えたりした場合は、編集中の内容を保つ
         if (formRef.current === form && form.date === entry.date && (!editingId || editingId === entry.id)) {
+          editSource.current = entry;
           setForm(prev => ({ ...prev, startTime: entry.startTime, endTime: entry.endTime, location: entry.location }));
           if (!editingId) setEditingId(entry.id);
         }
@@ -1299,38 +1615,69 @@
       };
 
       /* ---------- PDF export ---------- */
-      const exportPDF = () => {
+      // 印刷用の複製だけを整える。canvasの高さが決まる前に改ページの余白を確保する。
+      const layoutReport = (root, ratio, scale) => {
+        // テーブルの横スクロールを解除して全列を表示
+        root.querySelectorAll('.overflow-x-auto').forEach(el => {
+          el.style.overflow = 'visible';
+          el.style.marginLeft = '0';
+          el.style.marginRight = '0';
+        });
+        const table = root.querySelector('table');
+        if (!table) return;
+        table.style.minWidth = '0';
+        table.style.width = '100%';
+        // 備考列の truncate を PDF のみ解除（画面表示は変わらない）
+        table.querySelectorAll('td').forEach(el => {
+          el.style.maxWidth = 'none';
+          el.style.overflow = 'visible';
+          el.style.textOverflow = 'clip';
+          el.style.whiteSpace = el.colSpan === 1 && el.classList.contains('tabular-nums') ? 'nowrap' : 'normal';
+          el.style.overflowWrap = 'anywhere';
+        });
+        // html2pdf はキャンバスを用紙の縦横比で切る。1日分とその内訳を同じページに置く。
+        const box = root.getBoundingClientRect();
+        const height = Math.floor(Math.ceil(box.width) * scale * ratio) / scale;
+        let bottom = box.top + height;
+        const days = Array.from(table.tBodies);
+        days.forEach((day, i) => {
+          const end = i === days.length - 1 ? table.tFoot : day;
+          if (end.getBoundingClientRect().bottom < bottom - (i === days.length - 1 ? 20 : 8)) return;
+          const padRow = day.insertRow(0);
+          const cell = padRow.insertCell();
+          cell.colSpan = 8;
+          cell.style.height = Math.max(0, bottom - day.getBoundingClientRect().top + 10) + 'px';
+          const title = day.insertRow(1).insertCell();
+          title.colSpan = 8;
+          title.style.cssText = 'padding:6px 0;font-weight:bold;text-align:center';
+          title.textContent = root.querySelector('h2').textContent + '（続き）';
+          title.parentNode.after(table.tHead.rows[0].cloneNode(true));
+          bottom += height;
+        });
+      };
+
+      const exportPDF = async () => {
         if (!pdfRef.current) return;
-        html2pdf().set({
-          margin:      [10, 0, 10, 5],
-          filename:    `勤務記録_${reportMonth}.pdf`,
-          image:       { type: 'jpeg', quality: 0.98 },
-          html2canvas: {
-            scale: 2,
-            useCORS: true,
-            onclone: (clonedDoc) => {
-              // テーブルの横スクロールを解除して全列を表示
-              clonedDoc.querySelectorAll('.overflow-x-auto').forEach(el => {
-                el.style.overflow = 'visible';
-                el.style.marginLeft = '0';
-                el.style.marginRight = '0';
-              });
-              clonedDoc.querySelectorAll('table').forEach(el => {
-                el.style.minWidth = '0';
-                el.style.width = '100%';
-              });
-              // 備考列の truncate を PDF のみ解除（画面表示は変わらない）
-              clonedDoc.querySelectorAll('td').forEach(el => {
-                el.style.maxWidth = 'none';
-                el.style.overflow = 'visible';
-                el.style.textOverflow = 'clip';
-                el.style.whiteSpace = 'normal';
-              });
-            },
-          },
-          jsPDF:       { unit: 'mm', format: 'a4', orientation: 'portrait' },
-        }).from(pdfRef.current).save();
-        showToast('PDFを出力しました');
+        const scale = 2;
+        let overlay;
+        try {
+          const job = html2pdf().set({
+            margin: [10, 5, 10, 5],
+            filename: '勤務記録_' + reportMonth + '.pdf',
+            image: { type: 'jpeg', quality: 0.98 },
+            html2canvas: { scale, useCORS: true },
+            jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
+          }).from(pdfRef.current).toContainer();
+          overlay = await job.get('overlay');
+          const page = await job.get('pageSize');
+          layoutReport(await job.get('container'), page.inner.ratio, scale);
+          await job.save();
+          showToast('PDFを出力しました');
+        } catch {
+          showToast('PDFを出力できませんでした', 'error');
+        } finally {
+          overlay?.remove();
+        }
       };
 
       /* ---------- CSV export ---------- */
@@ -1340,9 +1687,10 @@
           .filter(e => e.date >= csvPeriod.startDate && e.date <= csvPeriod.endDate)
           .sort((a, b) => a.date.localeCompare(b.date));
 
-        const headers = ['日付', '曜日', '区分', '実始業', '実終業', '休憩', '実働時間', 'みなし時間', '場所', '備考'];
+        const headers = ['日付', '曜日', '区分', '実始業', '実終業', '休憩', '実働時間', 'みなし時間', '場所', '備考', '出社実働', 'リモート実働', '勤務内訳'];
         const rows = monthly.map(e => {
           const { dn } = makeDayLabel(e.date);
+          const parts = Work.totals([e]);
           return [
             e.date,
             dn,
@@ -1354,6 +1702,9 @@
             minsToHHMM(e.deemedMins || 0),
             getLocation(e),
             e.notes || '',
+            parts.unassignedMins ? '' : minsToHHMM(parts.officeMins),
+            parts.unassignedMins ? '' : minsToHHMM(parts.remoteMins),
+            Work.describe(e.periods || []),
           ];
         });
 
@@ -1400,14 +1751,19 @@
       };
 
       /* ---------- Derived values ---------- */
-      const curActualMins   = isTimeOff(form.category)
-        ? 0
-        : calcActualMins(form.startTime, form.endTime, form.breakTime);
+      const limits = form.periods && Work.dayLimits(form.date,
+        new Map(entries.filter(e => e.id !== editingId).map(e => [e.date, e])));
+      const split = form.periods && !isTimeOff(form.category) ? Work.summarize(form.periods, limits) : null;
+      const homeUnfinished = homeChoice && (homeChoice.start !== null || form.periods === homeChoice.initial ||
+        (!editingId && !form.periods.some(p => p.location === 'リモート')));
+      const curActualMins = isTimeOff(form.category) ? 0 : split
+        ? split.actualMins || 0 : calcActualMins(form.startTime, form.endTime, form.breakTime);
       const reportPeriod    = getReportPeriod(reportMonth);
       const monthlyEntries  = entries
         .filter(e => e.date >= reportPeriod.startDate && e.date <= reportPeriod.endDate)
         .sort((a, b) => a.date.localeCompare(b.date));
       const totalActualMins = monthlyEntries.reduce((s, e) => s + (e.actualMins || 0), 0);
+      const byLocation = Work.totals(monthlyEntries);
       const totalDeemedMins = monthlyEntries.reduce((s, e) => s + (e.deemedMins || 0), 0);
       const workDays        = monthlyEntries.filter(e => e.category === '出勤' || e.category === '休日出勤').length;
       const leaveDays       = monthlyEntries.filter(e => e.category === '年休' || e.category === '欠勤').length;
@@ -1491,62 +1847,92 @@
               <div className="space-y-4">
                 {/* 入力フォームカード */}
                 <div className="bg-white rounded-2xl shadow-sm p-4 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-widest">
-                      {editingId ? '記録を編集' : '新規記録'}
-                    </h2>
-                    {editingId && (
-                      <span className="text-xs bg-amber-100 text-amber-700 px-2.5 py-0.5 rounded-full font-semibold">
-                        編集中
-                      </span>
-                    )}
-                  </div>
-
-                  {/* 日付 / 区分 */}
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-500 mb-1.5">日付</label>
-                      <input type="date" value={form.date}
-                        onChange={e => handleFormChange('date', e.target.value)}
-                        className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 focus:bg-white transition-colors" />
+                  {homeChoice ? (
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-bold text-sm text-slate-700">
+                        {form.date.replaceAll('-', '/')}（{makeDayLabel(form.date).dn}） {form.category}
+                      </h2>
+                      <button onClick={backToList} className="text-xs text-slate-600 underline py-1">取りやめる</button>
                     </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-500 mb-1.5">区分</label>
-                      <select value={form.category}
-                        onChange={e => handleFormChange('category', e.target.value)}
-                        className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 focus:bg-white transition-colors appearance-none">
-                        {CATEGORIES.map(c => <option key={c}>{c}</option>)}
-                      </select>
-                    </div>
-                  </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-widest">
+                          {editingId ? '記録を編集' : '新規記録'}
+                        </h2>
+                        {editingId && (
+                          <span className="text-xs bg-amber-100 text-amber-700 px-2.5 py-0.5 rounded-full font-semibold">
+                            編集中
+                          </span>
+                        )}
+                      </div>
 
-                  {/* 時間フィールド */}
-                  <div className="grid grid-cols-2 gap-3">
-                    {[
-                      { field: 'startTime', label: '実始業' },
-                      { field: 'endTime',   label: '実終業' },
-                      { field: 'breakTime', label: '休憩'   },
-                      { field: 'overtime',  label: '時間外・深夜' },
-                    ].map(({ field, label }) => {
-                      const disabled = isTimeOff(form.category);
-                      return (
-                        <div key={field}>
-                          <label className="block text-xs font-semibold text-slate-500 mb-1.5">{label}</label>
-                          <input type="time" value={form[field]} disabled={disabled}
-                            step="1800"
-                            onChange={e => handleFormChange(field, e.target.value)}
-                            className={`w-full border rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 transition-colors ${
-                              disabled
-                                ? 'bg-slate-100 border-slate-100 text-slate-400 cursor-not-allowed'
-                                : 'border-slate-200 bg-slate-50 focus:bg-white'
-                            }`} />
+                      {/* 日付 / 区分 */}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-500 mb-1.5">日付</label>
+                          <input type="date" value={form.date}
+                            onChange={e => handleFormChange('date', e.target.value)}
+                            className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 focus:bg-white transition-colors" />
                         </div>
-                      );
-                    })}
-                  </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-500 mb-1.5">区分</label>
+                          <select value={form.category}
+                            onChange={e => handleFormChange('category', e.target.value)}
+                            className="w-full border border-slate-200 bg-slate-50 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 focus:bg-white transition-colors appearance-none">
+                            {CATEGORIES.map(c => <option key={c}>{c}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {split ? (
+                    <PeriodEditor periods={form.periods} choice={homeChoice} setChoice={setHomeChoice} limits={limits}
+                      onChange={periods => {
+                        if (homeChoice) setHomeChoice({ ...homeChoice, range: null, start: null });
+                        setForm(prev => ({ ...prev, periods }));
+                      }} />
+                  ) : (
+                    <div className="grid grid-cols-2 gap-3">
+                      {[
+                        { field: 'startTime', label: '実始業' },
+                        { field: 'endTime',   label: '実終業' },
+                        { field: 'breakTime', label: '休憩'   },
+                        { field: 'overtime',  label: '時間外・深夜' },
+                      ].map(({ field, label }) => {
+                        const disabled = isTimeOff(form.category);
+                        return (
+                          <div key={field}>
+                            <label className="block text-xs font-semibold text-slate-500 mb-1.5">{label}</label>
+                            <input type="time" value={form[field]} disabled={disabled}
+                              step="1800"
+                              onChange={e => handleFormChange(field, e.target.value)}
+                              className={`w-full border rounded-xl px-3 py-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-300 transition-colors ${
+                                disabled
+                                  ? 'bg-slate-100 border-slate-100 text-slate-400 cursor-not-allowed'
+                                  : 'border-slate-200 bg-slate-50 focus:bg-white'
+                              }`} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {/* 実働時間（自動計算） */}
-                  {!isTimeOff(form.category) ? (
+                  {split ? (
+                    split.error ? (
+                      <p role="alert" className="text-xs text-amber-800">{split.error}</p>
+                    ) : (
+                      <div className="bg-blue-50 rounded-xl px-3 py-2.5 text-xs text-blue-900 tabular-nums">
+                        <div className="flex items-center justify-between gap-1 flex-wrap">
+                          <span>出社 {minsToHHMM(split.officeMins)}　リモート {minsToHHMM(split.remoteMins)}</span>
+                          <strong className="text-base">実働 {minsToHHMM(split.actualMins)}</strong>
+                        </div>
+                        {split.gapMins > 0 && <div className="mt-1">移動などの空き時間 {minsToHHMM(split.gapMins)} は除外</div>}
+                      </div>
+                    )
+                  ) : !isTimeOff(form.category) ? (
                     <div className="flex items-center justify-between bg-blue-50 rounded-xl px-4 py-3">
                       <div>
                         <div className="text-xs text-blue-500 font-semibold">実働時間（自動計算）</div>
@@ -1561,8 +1947,41 @@
                     </div>
                   )}
 
-                  {/* 作業内容（チェックボックス） */}
-                  <div>
+                  {!isTimeOff(form.category) && !split && (
+                    <button type="button" className="text-teal-700 font-semibold text-sm py-1 w-full"
+                      onClick={() => {
+                        const initial = Work.forDay(form);
+                        const other = initial[0].location === '出社' ? 'リモート' : '出社';
+                        const periods = form.startTime === form.endTime ? [Work.period('出社'), Work.period('リモート')] :
+                          [...initial, Work.period(other)];
+                        setForm(prev => ({ ...prev, periods }));
+                      }}>
+                      ＋ {form.location === '出社' ? 'リモートの時間を追加' : '出社とリモートの時間を分ける'}
+                    </button>
+                  )}
+
+                  {/* 在宅からの追加では、作業を変えなければ詳細を開かずに保存できる */}
+                  <details open={!split} className="group">
+                    <summary className={split ? 'text-xs font-semibold text-slate-600 cursor-pointer py-1' : 'hidden'}>
+                      作業内容・時間外など{selectedTasks.length > 0 && '（' + selectedTasks.length + '件）'}
+                    </summary>
+                    {split && (
+                      <div className="grid grid-cols-2 gap-2 text-xs mt-2 mb-3">
+                        {homeChoice && (
+                          <label>区分
+                            <select value={form.category} onChange={e => handleFormChange('category', e.target.value)}
+                              className="block w-full mt-1 p-2 rounded-lg bg-slate-50">
+                              <option>出勤</option><option>休日出勤</option>
+                            </select>
+                          </label>
+                        )}
+                        <label>時間外・深夜
+                          <input type="time" value={form.overtime} step="1800"
+                            onChange={e => handleFormChange('overtime', e.target.value)}
+                            className="block w-full min-w-0 mt-1 p-2 rounded-lg bg-slate-50" />
+                        </label>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between mb-1.5">
                       <label className="text-xs font-semibold text-slate-500">作業内容</label>
                       {selectedTasks.length > 0 && (
@@ -1570,14 +1989,14 @@
                       )}
                     </div>
                     <div className="border border-slate-200 bg-slate-50 rounded-xl p-3 space-y-2.5">
-                      {[...DEFAULT_TASKS, ...customTasks].map(task => (
+                      {[...new Set([...DEFAULT_TASKS, ...customTasks, ...selectedTasks])].map(task => (
                         <label key={task} className="flex items-center gap-2.5 cursor-pointer select-none">
                           <input type="checkbox"
                             checked={selectedTasks.includes(task)}
                             onChange={() => toggleTask(task)}
                             className="w-5 h-5 rounded accent-blue-500 cursor-pointer shrink-0" />
                           <span className="text-slate-700 flex-1 leading-snug">{task}</span>
-                          {!DEFAULT_TASKS.includes(task) && (
+                          {customTasks.includes(task) && (
                             <button type="button" onClick={() => removeCustomTask(task)}
                               className="w-6 h-6 flex items-center justify-center rounded-lg text-slate-300 hover:text-red-400 hover:bg-red-50 transition-colors shrink-0">
                               <i className="fa-solid fa-xmark text-xs"></i>
@@ -1603,10 +2022,10 @@
                         保存値: {selectedTasks.join(', ')}
                       </p>
                     )}
-                  </div>
+                  </details>
 
                   {/* 場所（欠勤時は非表示） */}
-                  {form.category !== '欠勤' && (
+                  {form.category !== '欠勤' && !split && (
                     <div>
                       <label className="block text-xs font-semibold text-slate-500 mb-1.5">場所</label>
                       <select value={form.location || 'リモート'}
@@ -1620,28 +2039,28 @@
                   )}
 
                   {/* 保存 / リセット */}
-                  {returnToList && (
+                  {returnToList && !homeChoice && (
                     <p className="text-[11px] text-blue-600 text-center">
                       <i className="fa-solid fa-map-location-dot mr-1"></i>
                       照合から開いています。保存すると一覧に戻ります（↺ で取りやめて戻る）
                     </p>
                   )}
                   <div className="flex gap-2 pt-1">
-                    <button onClick={saveEntry}
-                      className="flex-1 bg-blue-500 hover:bg-blue-600 active:bg-blue-700 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-blue-200">
+                    <button onClick={saveEntry} disabled={!!split?.error || !!homeUnfinished}
+                      className="flex-1 bg-blue-500 hover:bg-blue-600 active:bg-blue-700 disabled:opacity-40 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-blue-200">
                       <i className="fa-solid fa-floppy-disk mr-2"></i>
-                      {editingId ? '更新する' : '保存する'}
+                      {homeChoice ? '保存して一覧に戻る' : editingId ? '更新する' : '保存する'}
                     </button>
-                    <button onClick={returnToList ? backToList : resetForm}
+                    {!homeChoice && <button onClick={returnToList ? backToList : resetForm}
                       className="w-12 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-600 font-bold py-3 rounded-xl transition-colors"
                       title="リセット">
                       <i className="fa-solid fa-arrow-rotate-left"></i>
-                    </button>
+                    </button>}
                   </div>
                 </div>
 
                 {/* Chatwork 報告カード */}
-                <div className="bg-white rounded-2xl shadow-sm p-4 space-y-3">
+                {!split && <div className="bg-white rounded-2xl shadow-sm p-4 space-y-3">
                   <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-widest flex items-center gap-1.5">
                     <i className="fa-solid fa-paper-plane text-teal-400"></i>
                     開始・終了報告
@@ -1665,7 +2084,7 @@
                     Chatwork にも投稿する
                     {!chatworkPost && <span className="text-slate-400">（今は投稿しません）</span>}
                   </label>
-                </div>
+                </div>}
               </div>
             )}
 
@@ -1676,6 +2095,7 @@
               <div className="space-y-3">
                 <input ref={timelineRef} type="file" accept=".json,application/json" className="hidden" onChange={loadTimeline} />
                 <TimelinePanel timeline={timeline} error={timelineError} office={office} entries={entries}
+                  homeView={homeView} setHomeView={setHomeView} onHome={openHomeDay} previous={lastRemote.current}
                   month={reportMonth} onMonthChange={setReportMonth} months={entries.map(e => toReportMonth(e.date))}
                   onPickFile={() => timelineRef.current && timelineRef.current.click()}
                   choosingOffice={choosingOffice} setChoosingOffice={setChoosingOffice}
@@ -1716,7 +2136,7 @@
                               </span>
                             </div>
                             <div className="flex gap-1 shrink-0">
-                              <button onClick={() => editEntry(entry)}
+                              <button onClick={() => editEntry(entry)} aria-label={entry.date + 'の記録を編集'}
                                 className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-300 hover:text-blue-500 hover:bg-blue-50 transition-colors">
                                 <i className="fa-solid fa-pen text-sm"></i>
                               </button>
@@ -1735,6 +2155,16 @@
                               <span className="font-bold text-slate-700 tabular-nums">
                                 実働 {minsToHHMM(entry.actualMins || 0)}
                               </span>
+                            </div>
+                          )}
+                          {entry.periods?.length > 0 && (
+                            <div className="mt-2 space-y-1 text-xs text-slate-600 tabular-nums">
+                              {entry.periods.map((p, i) => (
+                                <div key={i} className="flex flex-wrap justify-between gap-1">
+                                  <span>{p.location} {p.startTime}〜{p.endTime < p.startTime && '翌'}{p.endTime}</span>
+                                  <span>休憩 {p.breakTime} ・ 実働 {minsToHHMM(calcActualMins(p.startTime, p.endTime, p.breakTime))}</span>
+                                </div>
+                              ))}
                             </div>
                           )}
                           {entry.notes && (
@@ -1776,7 +2206,7 @@
                 {/* PDF 出力ターゲット */}
                 <div ref={pdfRef} className="bg-white rounded-2xl shadow-sm p-4 space-y-4">
                   <h2 className="text-center text-base font-bold text-slate-800 pb-1 border-b border-slate-100">
-                    {`${reportMonth.split('-')[0]}年${parseInt(reportMonth.split('-')[1])}月度（${formatPeriodLabel(reportMonth)}）勤務記録`}
+                    {`${monthTitle(reportMonth)}（${formatPeriodLabel(reportMonth)}）勤務記録`}
                   </h2>
 
                   {/* サマリー */}
@@ -1785,6 +2215,11 @@
                     <SummaryCard label="有休・欠勤"   value={`${leaveDays}日`}                color="amber"  />
                     <SummaryCard label="総実働時間"   value={minsToHHMM(totalActualMins)}     sub={`(${minsToHoursStr(totalActualMins)}h)`} color="blue"   />
                     <SummaryCard label="総みなし時間" value={minsToHHMM(totalDeemedMins)}    sub={`(${minsToHoursStr(totalDeemedMins)}h)`} color="purple" />
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs font-semibold text-slate-600 tabular-nums">
+                    <span>出社実働 {minsToHHMM(byLocation.officeMins)}</span>
+                    <span>リモート実働 {minsToHHMM(byLocation.remoteMins)}</span>
+                    {byLocation.unassignedMins > 0 && <span>混在・内訳なし {minsToHHMM(byLocation.unassignedMins)}</span>}
                   </div>
 
                   {/* テーブル */}
@@ -1805,12 +2240,12 @@
                             ))}
                           </tr>
                         </thead>
-                        <tbody>
-                          {monthlyEntries.map((entry, i) => {
-                            const { dn, isHol, isSat } = makeDayLabel(entry.date);
-                            const dateClass = isHol ? 'text-red-500 font-semibold' : isSat ? 'text-blue-500 font-semibold' : 'text-slate-700';
-                            return (
-                              <tr key={entry.id} className={i % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
+                        {monthlyEntries.map((entry, i) => {
+                          const { dn, isHol, isSat } = makeDayLabel(entry.date);
+                          const dateClass = isHol ? 'text-red-500 font-semibold' : isSat ? 'text-blue-500 font-semibold' : 'text-slate-700';
+                          return (
+                            <tbody key={entry.id}>
+                              <tr className={i % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
                                 <td className={`border border-slate-200 px-2 py-1.5 text-center whitespace-nowrap tabular-nums ${dateClass}`}>
                                   {entry.date.slice(5).replace('-', '/')}({dn})
                                 </td>
@@ -1836,9 +2271,16 @@
                                   {entry.notes || ''}
                                 </td>
                               </tr>
-                            );
-                          })}
-                        </tbody>
+                              {entry.periods?.length > 0 && (
+                                <tr>
+                                  <td colSpan="8" className="border border-slate-200 px-2 py-1 text-slate-600 text-xs tabular-nums">
+                                    {Work.describe(entry.periods)}
+                                  </td>
+                                </tr>
+                              )}
+                            </tbody>
+                          );
+                        })}
                         <tfoot>
                           <tr className="bg-slate-100 font-bold text-slate-700">
                             <td colSpan="4" className="border border-slate-200 px-2 py-1.5 text-right">

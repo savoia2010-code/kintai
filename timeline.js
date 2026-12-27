@@ -146,6 +146,33 @@
       });
     });
 
+    var places = groupPlaces(pieces, radius, mergeRadius);
+    var results = places.map(function (pl) {
+      var byDate = {}, nights = {};
+      pl.pieces.forEach(function (pc) {
+        if (pc.night) nights[pc.date] = true;
+        if (pc.day) (byDate[pc.date] = byDate[pc.date] || []).push([pc.a, pc.b]);
+      });
+      var dates = Object.keys(byDate).sort();
+      var total = 0;
+      dates.forEach(function (d) { total += unionLength(byDate[d]); });
+      var key = pl.placeId ||
+        (pl.lat !== null ? 'geo:' + pl.lat.toFixed(4) + ',' + pl.lng.toFixed(4) : 'unknown');
+      return {
+        key: key,
+        days: dates.length,
+        avgMins: dates.length ? Math.round(total / dates.length) : 0,
+        firstDate: dates[0],
+        lastDate: dates[dates.length - 1],
+        nightDays: Object.keys(nights).length,
+        office: { placeId: pl.placeId, placeIds: pl.placeIds, lat: pl.lat, lng: pl.lng }
+      };
+    }).filter(function (r) { return r.days > 0 && r.nightDays < r.days * nightRatio; });
+    results.sort(function (x, y) { return y.days - x.days || y.avgMins - x.avgMins; });
+    return results.slice(0, limit);
+  }
+
+  function groupPlaces(pieces, radius, mergeRadius) {
     var places = [];
     var byPid = new Map();
     function addTo(place, pc) {
@@ -196,29 +223,7 @@
       addTo(pl, pc);
     });
 
-    var results = places.map(function (pl) {
-      var byDate = {}, nights = {};
-      pl.pieces.forEach(function (pc) {
-        if (pc.night) nights[pc.date] = true;
-        if (pc.day) (byDate[pc.date] = byDate[pc.date] || []).push([pc.a, pc.b]);
-      });
-      var dates = Object.keys(byDate).sort();
-      var total = 0;
-      dates.forEach(function (d) { total += unionLength(byDate[d]); });
-      var key = pl.placeId ||
-        (pl.lat !== null ? 'geo:' + pl.lat.toFixed(4) + ',' + pl.lng.toFixed(4) : 'unknown');
-      return {
-        key: key,
-        days: dates.length,
-        avgMins: dates.length ? Math.round(total / dates.length) : 0,
-        firstDate: dates[0],
-        lastDate: dates[dates.length - 1],
-        nightDays: Object.keys(nights).length,
-        office: { placeId: pl.placeId, placeIds: pl.placeIds, lat: pl.lat, lng: pl.lng }
-      };
-    }).filter(function (r) { return r.days > 0 && r.nightDays < r.days * nightRatio; });
-    results.sort(function (x, y) { return y.days - x.days || y.avgMins - x.avgMins; });
-    return results.slice(0, limit);
+    return places;
   }
 
   function isOfficeVisit(visit, office, radiusM) {
@@ -235,6 +240,46 @@
   }
 
   function fmt(mins) { return pad(Math.floor(mins / 60)) + ':' + pad(mins % 60); }
+
+  // 自宅は月度ごとに利用者が選ぶ。場所や滞在はブラウザのメモリ内だけで使う。
+  // 時刻を丸める前に重複を除く。外出をまたいで選んだり、滞在外の端数を含めたりしない。
+  function findHomeCandidates(visits, office, range) {
+    var pieces = [];
+    var from = dateToMs(range.from), until = dateToMs(range.to) + DAY_MS;
+    (visits || []).forEach(function (v) {
+      if (v.end <= from || v.start >= until || (!v.placeId && !hasCoords(v)) || isOfficeVisit(v, office)) return;
+      for (var day = Math.max(from, dateToMs(jstDate(v.start))); day < Math.min(until, v.end); day += DAY_MS) {
+        pieces.push({ visit: v, date: jstDate(day),
+          start: Math.max(0, v.start - day), end: Math.min(DAY_MS, v.end - day) });
+      }
+    });
+    // 自宅周辺の別の施設を巻き込まないよう会社よりも狭くまとめる。
+    return groupPlaces(pieces, 50, 50).map(function (pl) {
+      var byDay = new Map();
+      pl.pieces.forEach(function (pc) {
+        if (!byDay.has(pc.date)) byDay.set(pc.date, []);
+        byDay.get(pc.date).push([pc.start, pc.end]);
+      });
+      var days = [], nights = 0, total = 0;
+      Array.from(byDay.keys()).sort().forEach(function (date) {
+        var stays = unionIntervals(byDay.get(date));
+        var night = 0;
+        var windows = stays.map(function (iv) {
+          night += Math.max(0, Math.min(iv[1], 5 * 3600000) - iv[0]);
+          total += iv[1] - iv[0];
+          return {
+            label: fmt(Math.floor(iv[0] / 60000)) + '〜' + fmt(Math.floor(iv[1] / 60000)),
+            from: Math.ceil(iv[0] / 1800000) * 30, to: Math.floor(iv[1] / 1800000) * 30
+          };
+        }).filter(function (w) { return w.from < w.to; });
+        if (night >= 3600000) nights++;
+        if (windows.length) days.push({ date: date, windows: windows });
+      });
+      return { nights: nights, days: days, total: total };
+    }).filter(function (c) { return c.days.length; })
+      .sort(function (a, b) { return b.nights - a.nights || b.days.length - a.days.length || b.total - a.total; })
+      .slice(0, 5);
+  }
 
   function summarizeOfficeDays(visits, office, opts) {
     opts = opts || {};
@@ -287,6 +332,16 @@
     if (cat !== '出勤' && cat !== '休日出勤') return null;
     if (!hasData) return { status: 'noData', message: 'タイムラインなし', suggestion: null };
     var loc = entry.location;
+    if (entry.periods && entry.periods.length) {
+      var officePeriods = entry.periods.filter(function (p) { return p.location === '出社'; });
+      if (!officeDay && !officePeriods.length) return null;
+      if (!officeDay) return { status: 'missingOffice', message: '出社の記録だが会社の滞在なし', suggestion: null };
+      if (officePeriods.length && officePeriods[0].startTime === A &&
+          officePeriods[officePeriods.length - 1].endTime === (L === '24:00' ? '00:00' : L)) {
+        return { status: 'ok', message: '出社時間が一致', suggestion: null };
+      }
+      return { status: 'diff', message: '会社 ' + A + '〜' + L + '・出社の内訳を確認', suggestion: null };
+    }
     if (loc === '出社') {
       if (!officeDay) {
         return { status: 'missingOffice', message: '出社の記録だが会社の滞在なし', suggestion: null };
@@ -345,7 +400,7 @@
   var api = {
     parseTimeline: parseTimeline, jstDate: jstDate, jstMins: jstMins, splitByDay: splitByDay,
     distanceM: distanceM, findOfficeCandidates: findOfficeCandidates, isOfficeVisit: isOfficeVisit,
-    summarizeOfficeDays: summarizeOfficeDays, snapToHalfHour: snapToHalfHour,
+    summarizeOfficeDays: summarizeOfficeDays, findHomeCandidates: findHomeCandidates, snapToHalfHour: snapToHalfHour,
     compareDay: compareDay, matchPeriod: matchPeriod
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

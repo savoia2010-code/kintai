@@ -153,3 +153,22 @@ test('未認証・種別や送り元の誤りはエラーを返し、追記も�
   assert.deepEqual(gas.rows, []);
   assert.deepEqual(gas.posts, []);
 });
+
+test('出社の記録に在宅で選んだ勤務だけを加え、GAS版12の同じ1行から内訳を復元できる', () => {
+  const W = require('../work-periods.js');
+  const gas = fakeApp();
+  const date = '2026-12-28', time = date + 'T10:00:00Z';
+  const base = { date, category: '出勤', deemedMins: 450, notes: '打合せ', overtime: '00:00' };
+  const office = W.period('出社', '09:00', '17:00', '01:00');
+  const remote = W.period('リモート', '22:30', '00:00');
+  const store = data => assert.equal(gas.send(time, { action: 'saveRecord', ...W.toSheet(data) }).status, 'ok');
+  store({ ...base, ...office, actualMins: 420 });
+  const entry = { ...base, ...office, location: '混在', endTime: '00:00', actualMins: 510, periods: [office, remote] };
+  store(entry);
+  const read = () => gas.read('2027-01', 'getRecords').entries.map(W.fromSheet);
+  assert.deepEqual(read(), [entry]);
+  assert.deepEqual(gas.posts, []);
+  assert.deepEqual(gas.rows, []);
+  store({ ...base, ...office, actualMins: 420 });
+  assert.deepEqual(read(), [{ ...base, ...office, actualMins: 420 }]);
+});

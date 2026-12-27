@@ -213,3 +213,38 @@ test('weekend office day without a record suggests 休日出勤', () => {
   const rows = T.matchPeriod([], od, new Set(['2026-11-07']), { from: '2026-11-01', to: '2026-11-30' });
   assert.equal(rows[0].suggestion.category, '休日出勤');
 });
+
+test('自宅は選択した月度の夜間滞在から候補を出す。会社・月度外・座標と場所IDは結果に含めない', () => {
+  const r = { from: '2026-12-26', to: '2027-01-25' };
+  const visits = [
+    V('2026-12-25', '00:00', '08:00', 'OLD'), V('2027-01-26', '01:00', '08:00', 'NEW'),
+    V('2026-12-26', '00:00', '07:00', 'HOME'), V('2026-12-27', '02:00', '06:30', 'HOME'),
+    V('2026-12-26', '09:00', '18:00', 'OFFICE', 12, 22), V('2026-12-26', '10:00', '11:00', 'SHOP', 13, 23),
+    V('2026-12-26', '00:00', '15:00', '', null, null)
+  ];
+  const candidates = T.findHomeCandidates(visits, { placeId: 'OFFICE' }, r);
+  assert.equal(candidates.length, 2);
+  assert.equal(candidates[0].nights, 2);
+  assert.deepEqual(candidates[0].days.map(d => d.date), ['2026-12-26', '2026-12-27']);
+  assert.equal(candidates[1].nights, 0);
+  assert.doesNotMatch(JSON.stringify(candidates), /lat|lng|placeId|HOME|OFFICE|SHOP|OLD|NEW/);
+});
+
+test('在宅の重複をまとめて日本時間で日を分ける。外出を含めず完全に在宅した30分枠だけを残す', () => {
+  const r = { from: '2026-12-26', to: '2026-12-27' };
+  const segment = (start, end) => ({ start: Date.parse(start), end: Date.parse(end), placeId: 'HOME' });
+  const visits = [
+    segment('2026-12-26T09:30:01Z', '2026-12-27T00:12:00Z'),
+    V('2026-12-26', '19:00', '22:00', 'HOME'), V('2026-12-27', '09:20', '09:40', 'HOME'),
+    V('2026-12-27', '10:00', '11:00', 'HOME'), V('2026-12-27', '12:45', '13:46', 'HOME')
+  ];
+  const [home] = T.findHomeCandidates(visits, null, r);
+  assert.deepEqual(home.days, [
+    { date: '2026-12-26', windows: [{ from: 1140, to: 1440, label: '18:30〜24:00' }] },
+    { date: '2026-12-27', windows: [
+      { from: 0, to: 540, label: '00:00〜09:12' }, { from: 600, to: 660, label: '10:00〜11:00' },
+      { from: 780, to: 810, label: '12:45〜13:46' }
+    ] }
+  ]);
+  assert.equal(home.nights, 1);
+});
