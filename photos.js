@@ -242,7 +242,40 @@
     });
   }
 
-  const store = { list: () => read('items'), bytes: id => read('files', id), register, change, markShared };
+  // 送信中・結果不明の写真は、送信結果が確定するまで移さない。
+  function canMove(item, selected = item) {
+    return !!item?.version && ['pending', 'sent', 'history'].includes(item.status) &&
+      item.id === selected.id && item.version === selected.version &&
+      item.month === selected.month && item.status === selected.status;
+  }
+
+  // 写真本体には触れず、一覧で選んだ全件の月度だけを1トランザクションで更新する。
+  // 送信開始や登録し直しを検出したら、すでに処理した行も含めて取り消す。
+  async function moveMonth(items, from, to) {
+    const valid = m => typeof m === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(m);
+    if (!valid(from) || !valid(to) || from === to || !items.length ||
+        new Set(items.map(p => p.id)).size !== items.length) throw new Error('移動先と写真を確認してください');
+    return transaction(['items'], 'readwrite', (get, done) => {
+      const records = get('items');
+      const moved = [];
+      items.forEach(item => {
+        const req = records.get(item.id);
+        req.onsuccess = () => {
+          const row = req.result;
+          if (!canMove(row, item) || row.month !== from) {
+            records.transaction.abort();
+            return;
+          }
+          const next = { ...row, month: to, version: crypto.randomUUID() };
+          records.put(next);
+          moved.push(next);
+        };
+      });
+      done(moved);
+    });
+  }
+
+  const store = { list: () => read('items'), bytes: id => read('files', id), register, change, markShared, moveMonth };
 
   // 一覧で選び直した登録済み写真も見られるようにする。日付なしの写真を一時的に
   // 表示しただけでは、保存済みの日付や月度、送信状態を更新しない。
@@ -352,7 +385,7 @@
   }
 
   const api = { DB_NAME, MAX_BYTES, SHORTCUT, shiftDay, shortcutURL, captureDate, readCaptureDay,
-    fitSize, prepare, store, gallery, targetsFor, fileName, makeShareFile, filePayload, sendBatch };
+    fitSize, prepare, store, gallery, canMove, targetsFor, fileName, makeShareFile, filePayload, sendBatch };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.KintaiPhotos = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -3,6 +3,7 @@
   'use strict';
 
   const icons = { '動画': '🎬', 'アプリ': '📱', '画像': '🖼️', 'その他': '📎' };
+  const deliverablesKey = 'kintai_v1_deliverables';
   const pad = n => String(n).padStart(2, '0');
   const maxBytes = 5000000;
 
@@ -62,6 +63,50 @@
   function unchanged(before, after) {
     return before.month === after.month && before.message === after.message &&
       JSON.stringify(before.days) === JSON.stringify(after.days);
+  }
+
+  // 月度だけ変更する。別の月の登録や、同じ名前の別の成果物はそのままにする。
+  // 写真はIndexedDB、他の成果物はlocalStorage。後者の保存に失敗したら写真を戻す。
+  async function moveSelection({ from, to, selected, pictures, deliverables, storage, photoStore }) {
+    const valid = m => typeof m === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(m);
+    if (!valid(from) || !valid(to) || from === to) throw new Error('別の月度を選んでください。');
+    if (!selected.length && !pictures.length) throw new Error('移す写真か成果物を選んでください。');
+    const targets = new Set(selected);
+    const moved = [];
+    const next = selected.length ? deliverables.map(item => {
+      if (item.month !== from || !targets.has(item)) return item;
+      const changed = { ...item, month: to };
+      moved.push(changed);
+      return changed;
+    }) : deliverables;
+    const conflict = '成果物が変更されています。アプリを開き直して選び直してください。';
+    if (moved.length !== selected.length) throw new Error(conflict);
+    const original = selected.length && JSON.stringify(deliverables);
+    const check = () => {
+      if (selected.length && storage.getItem(deliverablesKey) !== original) throw new Error(conflict);
+    };
+    check();
+    let photos = [];
+    if (pictures.length) {
+      try {
+        photos = await photoStore.moveMonth(pictures, from, to);
+      } catch {
+        throw new Error('写真を移せませんでした。送信状態と端末の空き容量を確認し、選び直してください。');
+      }
+    }
+    if (selected.length) {
+      try {
+        check();
+        storage.setItem(deliverablesKey, JSON.stringify(next));
+      } catch (err) {
+        if (photos.length) {
+          try { await photoStore.moveMonth(photos, to, from); }
+          catch { throw new Error('成果物を保存できず、写真を戻せませんでした。両方の月度を確認してください。'); }
+        }
+        throw new Error(err.message === conflict ? conflict : '移動を取り消しました。端末の空き容量を確認してください。');
+      }
+    }
+    return { deliverables: next, selected: moved, pictures: photos, from, to };
   }
 
   // A4の実寸で1日分ずつ配置。内訳は同じtbody、合計は最後の日と同じページに置く。
@@ -170,7 +215,7 @@
   }
 
   const api = { report, getReportPeriod, formatPeriodLabel, monthTitle, minsToHHMM, icons,
-    unchanged, makePdf, payload, maxBytes };
+    unchanged, moveSelection, deliverablesKey, makePdf, payload, maxBytes };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.KintaiMonthly = api;
 })(typeof window === 'undefined' ? globalThis : window);

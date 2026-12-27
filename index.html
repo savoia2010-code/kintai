@@ -21,8 +21,8 @@
   <!-- タイムライン照合のロジック（ブラウザ内だけで処理） -->
   <script src="timeline.js?v=3"></script>
   <script src="work-periods.js?v=2"></script>
-  <script src="photos.js?v=1"></script>
-  <script src="monthly.js?v=1"></script>
+  <script src="photos.js?v=2"></script>
+  <script src="monthly.js?v=2"></script>
   <!-- 打刻（開始・終了報告の自動保存と、打刻との照合） -->
   <script src="punch.js?v=4"></script>
 
@@ -200,7 +200,7 @@
     }
 
     /** 対象月の選択（◀ ▶ とプルダウン） */
-    function MonthSelect({ value, onChange, months = [] }) {
+    function MonthSelect({ value, onChange, months = [], label = '対象月度' }) {
       const current = getCurrentReportMonth();
       let start = shiftMonth(current, -12);
       let end   = shiftMonth(current, 1);
@@ -219,7 +219,7 @@
               <span className="text-xs text-slate-500 tabular-nums">{formatPeriodLabel(value)}</span>
               <i className="fa-solid fa-chevron-down absolute right-2 text-xs text-slate-500"></i>
             </div>
-            <select value={value} aria-label="対象月度" onChange={e => onChange(e.target.value)}
+            <select value={value} aria-label={label} onChange={e => onChange(e.target.value)}
               className="absolute inset-0 w-full h-full cursor-pointer opacity-0">
               {list.map(m => (
                 <option key={m} value={m}>{monthTitle(m)} {formatPeriodLabel(m)}{m === current ? ' ★' : ''}</option>
@@ -239,7 +239,7 @@
 
     const LOCATION_OPTIONS  = ['リモート', '出社'];
     const LOCATION_ICONS    = { 'リモート': '🏠', '出社': '🏢', '混在': '🔀' };
-    const DELIVERABLES_KEY  = 'kintai_v1_deliverables';
+    const DELIVERABLES_KEY  = Monthly.deliverablesKey;
     const DELIVERABLE_TYPES = ['動画', 'アプリ', '画像', 'その他'];
     const SENT_IMAGES_KEY   = 'kintai_v1_sent_images';
     const ACCESS_KEY_KEY    = 'kintai_v1_access_key';
@@ -918,6 +918,19 @@
         return true;
       };
 
+      const moveSelection = async selection => {
+        if (lock.current) throw new Error('写真の処理が終わってから移してください。');
+        lock.current = true;
+        setProgress('月度を変更中…');
+        try {
+          return await Monthly.moveSelection({ ...selection, photoStore: Photos?.store, storage: localStorage });
+        } finally {
+          if (selection.pictures.length) await refresh();
+          lock.current = false;
+          setProgress('');
+        }
+      };
+
       const present = (list, item) => setViewer({ list, index: list.indexOf(item) });
       const gallery = useMemo(() => Photos?.gallery(items, picked), [items, picked]);
       const checkConnection = async () => {
@@ -926,7 +939,7 @@
         return reply.configured === true ? 'ready' : 'unset';
       };
       return { configured, items, ...gallery, clearReview: () => setPicked([]), viewer, setViewer, present, openDay, setOpenDay, progress,
-        busy: !!progress, problem, dbError, refresh, importPhotos, update, send, checkConnection, confirmShared };
+        busy: !!progress, problem, dbError, refresh, importPhotos, update, send, checkConnection, confirmShared, moveSelection };
     }
 
     function PhotoInput({ text, disabled, onFiles, secondary }) {
@@ -1103,6 +1116,146 @@
           </div>
           {children}
         </dialog>
+      );
+    }
+
+    function MoveMonthDialog({ source, onMove, onClose, busy, error }) {
+      const { from, pictures, items } = source;
+      const [to, setTo] = useState(() => shiftMonth(from, -1));
+      const [chosen, setChosen] = useState(new Set());
+      const movable = pictures.filter(p => Photos.canMove(p));
+      const all = [...movable, ...items];
+      const picked = movable.filter(p => chosen.has(p));
+      const selected = items.filter(d => chosen.has(d));
+      const toggle = item => setChosen(prev => {
+        const next = new Set(prev);
+        if (next.has(item)) next.delete(item);
+        else next.add(item);
+        return next;
+      });
+      const ready = !busy && !error && chosen.size > 0 && from !== to;
+      const status = { pending: '未送信', sent: '送信済み', history: '送信履歴あり', sending: '送信中・結果不明' };
+
+      return (
+        <PreviewDialog title="別の月度へ移す" onClose={onClose} sending={busy}>
+          <fieldset disabled={busy || !!error} className="min-w-0 p-4 space-y-4">
+            <div className="rounded-xl bg-blue-50 p-3 space-y-2">
+              <p className="text-sm text-slate-700">移動元　<strong>{monthTitle(from)}</strong>　{formatPeriodLabel(from)}</p>
+              <div className="text-xs font-bold text-blue-800">移動先</div>
+              <MonthSelect label="移動先の月度" value={to} onChange={setTo} months={[from]} />
+              {from === to && <p className="text-xs text-amber-900">移動元と違う月度を選んでください。</p>}
+            </div>
+            <p className="text-xs leading-relaxed text-slate-600">
+              写真の日付や送信状態、成果物の内容は変わりません。Chatworkには送信しません。
+            </p>
+            <div className="flex justify-between items-center gap-2">
+              <h4 className="text-sm font-bold">移すものを選択</h4>
+              <button type="button" className="rounded-lg bg-blue-50 text-blue-700 text-sm font-semibold px-3 py-2.5 disabled:opacity-40"
+                disabled={!all.length} onClick={() => setChosen(new Set(chosen.size === all.length ? [] : all))}>
+                {chosen.size && chosen.size === all.length ? '選択をすべて解除' : 'すべて選択'}
+              </button>
+            </div>
+            {pictures.length > 0 && (
+              <section className="space-y-2">
+                <h4 className="text-xs font-semibold text-slate-600">写真　{picked.length} / {pictures.length}枚</h4>
+                <div className="grid grid-cols-3 min-[420px]:grid-cols-4 gap-2">
+                  {pictures.map((p, i) => (
+                    <label key={p.id} className={'relative rounded-xl border-2 overflow-hidden text-center text-[11px] pb-1 ' +
+                      (!Photos.canMove(p) ? 'opacity-60' : chosen.has(p) ? 'border-blue-600 bg-blue-50 text-blue-900' : 'border-slate-100 text-slate-600')}>
+                      <img src={p.thumb} alt="" loading="lazy" className="w-full aspect-square object-cover mb-1" />
+                      <input type="checkbox" aria-label={'写真 ' + (i + 1) + '枚目 ' + status[p.status]}
+                        className="absolute top-1.5 left-1.5 w-5 h-5 accent-blue-600" checked={chosen.has(p)}
+                        disabled={!Photos.canMove(p)} onChange={() => toggle(p)} />
+                      <span className="block">{p.day ? p.day.slice(5).replace('-', '/') : '日付なし'}</span>
+                      <span className="font-semibold">{status[p.status]}</span>
+                    </label>
+                  ))}
+                </div>
+                {movable.length !== pictures.length && <p className="text-xs text-amber-800">送信中の写真は移せません。結果が不明な写真は、写真を開いて送信結果を確認してください。</p>}
+              </section>
+            )}
+            {items.length > 0 && (
+              <section className="space-y-2">
+                <h4 className="text-xs font-semibold text-slate-600">アプリ・動画など　{selected.length} / {items.length}件</h4>
+                {items.map((d, i) => (
+                  <label key={i} className={'flex items-start gap-3 rounded-xl border p-3 ' +
+                    (chosen.has(d) ? 'border-blue-600 bg-blue-50' : 'border-slate-200')}>
+                    <input type="checkbox" checked={chosen.has(d)} onChange={() => toggle(d)}
+                      className="w-5 h-5 shrink-0 accent-blue-600" />
+                    <span className="min-w-0 text-sm" style={{ overflowWrap: 'anywhere' }}>
+                      <span className="block text-xs text-slate-600">{DELIVERABLE_ICONS[d.type]} {d.type}</span>
+                      <strong>{d.title}</strong>
+                      {d.url && <span className="block text-xs text-slate-500">{d.url}</span>}
+                      {d.description && <span className="block text-xs text-slate-600 mt-1">{d.description}</span>}
+                    </span>
+                  </label>
+                ))}
+              </section>
+            )}
+          </fieldset>
+          <div className="sticky bottom-0 bg-white px-4 py-3 space-y-2 border-t border-slate-200">
+            {error ? <p role="alert" className="text-sm text-red-700">{error}</p> :
+              <p role="status" className="text-center text-sm font-semibold">選択中　写真 {picked.length}枚 ・ 成果物 {selected.length}件</p>}
+            <div className="flex gap-2">
+              <button type="button" onClick={onClose} disabled={busy} className="rounded-xl border px-3 py-3 text-sm text-slate-600">キャンセル</button>
+              <button type="button" disabled={!ready} onClick={() => onMove({ from, to, pictures: picked, selected })}
+                className="flex-1 rounded-xl bg-blue-600 active:bg-blue-800 text-white font-bold py-3 text-sm disabled:opacity-40">
+                {busy ? '移動中…' : monthTitle(to) + 'へ移す'}
+              </button>
+            </div>
+          </div>
+        </PreviewDialog>
+      );
+    }
+
+    function MoveDeliverables({ month, deliverables, photos, onMoved }) {
+      const [source, setSource] = useState(null);
+      const [last, setLast] = useState(null);
+      const [error, setError] = useState('');
+      const [busy, setBusy] = useState(false);
+      const pictures = photos.dbError ? [] : photos.items.filter(p => p.month === month);
+      const items = deliverables.filter(d => d.month === month);
+      useEffect(() => {
+        setLast(previous => previous?.to === month ? previous : null);
+        setError('');
+      }, [month]);
+
+      const move = async (selection, undo = false) => {
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        try {
+          const result = await photos.moveSelection({ ...selection, deliverables });
+          setSource(null);
+          setLast(undo ? null : result);
+          onMoved(result, undo);
+        } catch (err) {
+          setError(err.message || '移動できませんでした。アプリを開き直して確認してください。');
+        } finally {
+          setBusy(false);
+        }
+      };
+      return (
+        <>
+          {last?.to === month && (
+            <div role="status" className="rounded-xl bg-emerald-50 text-emerald-900 px-3 py-2 text-sm">
+              <p>{monthTitle(last.to)}に{[last.pictures.length && '写真' + last.pictures.length + '枚',
+                last.selected.length && '成果物' + last.selected.length + '件'].filter(Boolean).join('と')}を移しました。</p>
+              <button type="button" disabled={busy || photos.busy} className="underline font-bold py-2 disabled:opacity-40"
+                onClick={() => move({ from: last.to, to: last.from, pictures: last.pictures, selected: last.selected }, true)}>
+                元に戻す（{monthTitle(last.from)}）
+              </button>
+              {!source && error && <p className="text-red-700" role="alert">{error}</p>}
+            </div>
+          )}
+          <button type="button" disabled={busy || photos.busy || (!items.length && !pictures.length)}
+            onClick={() => { setError(''); setSource({ from: month, pictures, items }); }}
+            className="w-full rounded-xl border border-blue-200 text-blue-700 bg-blue-50 py-3 text-sm font-semibold disabled:opacity-40">
+            <i className="fa-solid fa-calendar-days mr-2"></i>写真・成果物を別の月度へ移す
+          </button>
+          {source && <MoveMonthDialog source={source} busy={busy} error={error} onMove={move}
+            onClose={() => { setSource(null); setError(''); }} />}
+        </>
       );
     }
 
@@ -1757,6 +1910,7 @@
       const pdfRef    = useRef(null);
       const backupRef = useRef(null);
       const entriesRef = useRef(entries);
+      const savedDeliverables = useRef(deliverables);
       const formRef = useRef(form);
       const pendingRef = useRef(pending);
       const syncingRef = useRef(null);
@@ -1776,7 +1930,10 @@
       useEffect(() => { formRef.current = form; }, [form]);
 
       useEffect(() => {
+        // 月度の移動は保存に成功してから画面に反映するので、ここで二重に書き込まない。
+        if (savedDeliverables.current === deliverables) return;
         localStorage.setItem(DELIVERABLES_KEY, JSON.stringify(deliverables));
+        savedDeliverables.current = deliverables;
       }, [deliverables]);
 
       useEffect(() => {
@@ -2922,6 +3079,16 @@
                   </h2>
                   <MonthSelect value={deliverableMonth} onChange={setDeliverableMonth}
                     months={[...entries.map(e => toReportMonth(e.date)), ...deliverables.map(d => d.month).filter(Boolean), ...photos.items.map(p => p.month)]} />
+                  <MoveDeliverables month={deliverableMonth} deliverables={deliverables} photos={photos}
+                    onMoved={(result, undo) => {
+                      if (result.selected.length) {
+                        savedDeliverables.current = result.deliverables;
+                        setDeliverables(result.deliverables);
+                      }
+                      setDeliverableMonth(result.to);
+                      if (undo) showToast(monthTitle(result.to) + 'に戻しました');
+                      window.scrollTo(0, 0);
+                    }} />
                   <button onClick={() => setMonthlyReview(Monthly.report(deliverableMonth, entries, deliverables))}
                     className="w-full bg-teal-700 hover:bg-teal-800 active:bg-teal-900 text-white font-bold py-3 rounded-xl transition-colors shadow-sm shadow-teal-100 flex items-center justify-center gap-2">
                     <i className="fa-solid fa-file-circle-check"></i>月次報告を確認・送信
@@ -2940,6 +3107,7 @@
                   <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-widest flex items-center gap-1.5">
                     <i className="fa-solid fa-trophy text-amber-400"></i>
                     成果物を登録
+                    <span className="ml-auto text-amber-800 tracking-normal">{monthTitle(deliverableMonth)}</span>
                   </h2>
                   <div className="grid grid-cols-2 gap-3">
                     <div>

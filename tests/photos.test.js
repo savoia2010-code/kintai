@@ -3,6 +3,29 @@ const assert = require('node:assert/strict');
 const photos = require('../photos.js');
 const month = '2026-12';
 
+test('月度変更では送信中の写真、未登録の写真、選択後に削除・更新された写真を拒否する', () => {
+  const p = { id: 'a', version: 'v1', month, status: 'pending' };
+  for (const status of ['pending', 'sent', 'history']) {
+    const item = { ...p, status };
+    assert.equal(photos.canMove(item), true);
+    assert.equal(photos.canMove({ ...item }, item), true);
+  }
+  for (const row of [undefined, { ...p, status: 'sending' }, { ...p, status: 'unknown' }, { ...p, version: '' }]) {
+    assert.equal(photos.canMove(row), false);
+  }
+  for (const row of [undefined, { ...p, id: 'b' }, { ...p, status: 'sent' },
+    { ...p, version: 'v2' }, { ...p, month: '2027-01' }]) {
+    assert.equal(photos.canMove(row, p), false);
+  }
+});
+
+test('写真の移動先が無効、選択なし、重複選択なら保存先を開く前に中止する', async () => {
+  const p = { id: 'a', version: 'v1', month, status: 'pending' };
+  for (const [items, to] of [[[p], month], [[p], '2026-13'], [[], '2027-01'], [[p, { ...p }], '2027-01']]) {
+    await assert.rejects(photos.store.moveMonth(items, month, to), /移動先と写真/);
+  }
+});
+
 // 画像も撮影日時も架空。撮影日時以外の文字列を作業データに持ち込まない。
 function metadata(endian, stamp, zone) {
   const data = new ArrayBuffer(180);
