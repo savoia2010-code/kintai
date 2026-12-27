@@ -125,6 +125,32 @@ test('アプリからテスト用に2枚を一括送信し、途中で参加者�
   }
 });
 
+test('10枚を1回の操作で順に送り、連番・内容・送信済みの記録が1枚ずつ一致する', async () => {
+  const gas = app({ props: trial });
+  const month = '2026-12';
+  const items = Array.from({ length: 10 }, (_, i) => ({
+    id: i + 1, code: String(i + 1).padStart(8, '0'), month, size: 1, mime: 'image/jpeg', status: 'pending',
+  }));
+  assert.equal(gas.send({ action: 'photoStatus' }).configured, true);
+  const progress = [];
+  await photos.sendBatch({
+    month, items, caption: 'サンプル', interval: 0,
+    db: { bytes: id => Uint8Array.of(id), change: (item, patch) => Object.assign(item, patch) },
+    post: data => assert.equal(gas.send(data).uploaded, true),
+    onSent: (item, n) => progress.push([item.id, n]),
+  });
+  const uploads = gas.calls.filter(c => c.options.method === 'post');
+  assert.equal(uploads.length, 10);
+  assert.equal(gas.calls.filter(c => c.url.endsWith('/members')).length, 11);
+  for (const [i, { options: { payload } }] of uploads.entries()) {
+    assert.equal(payload.message, (i === 0 ? 'サンプル' : '') + '（' + (i + 1) + '/10）');
+    assert.deepEqual(payload.file.bytes, [i + 1]);
+    assert.deepEqual(progress[i], [i + 1, i + 1]);
+    assert.equal(items[i].status, 'sent');
+  }
+  assert.deepEqual(photos.targetsFor(items, month), []);
+});
+
 test('写真を送る前に、認証済みの端末へ設定の有無だけを返す。Chatworkへは通信しない', () => {
   const gas = app();
   assert.deepEqual(gas.send({ action: 'photoStatus' }), { status: 'ok', configured: true });
